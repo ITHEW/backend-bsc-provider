@@ -1,0 +1,1134 @@
+import pool from '../db/pool.js';
+import {
+  canManageFinanceData,
+  normalizeDepartmentCodeAlias,
+  recordAuditLog,
+} from './accessScopeService.js';
+import { loginHewMain } from './hewMainSyncService.js';
+import {
+  ALLOWED_ADJUSTMENT_TYPES,
+  ALLOWED_REQUEST_CATEGORIES,
+  ALLOWED_REQUEST_STATUSES,
+  ALLOWED_REQUEST_URGENCIES,
+  buildLkComparisonRows,
+  computeApprovedAdjustmentImpact,
+  currentPeriod,
+  dateRangeForYearMonth,
+  extractAccountMonthlyProjection,
+  formatSqlDate,
+  generateRequestNo,
+  isValidPeriod,
+  nextMonthPeriod,
+  periodToYearMonth,
+  resolveAccountAllocations,
+  validateSameDepartmentTransfer,
+} from './reportingBudgetUtils.js';
+
+const upstreamCache = new Map();
+const UPSTREAM_TTL_MS = 60 * 1000;
+
+async function fetchJsonSafe(url, headers = {}, timeoutMs = 10000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { headers, signal: ctrl.signal });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  } catch (err) {
+    return { ok: false, status: 0, json: null, error: err.message };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getDepartmentsMap() {
+  const [rows] = await pool.query('SELECT dept_code, name FROM departments ORDER BY dept_code ASC');
+  const map = new Map();
+  for (const r of rows) {
+    const code = normalizeDepartmentCodeAlias(r.dept_code) || r.dept_code;
+    if (!map.has(code)) {
+      map.set(code, { dept_code: code, name: r.name });
+    }
+  }
+  if (!map.has('F&A')) {
+    map.set('F&A', { dept_code: 'F&A', name: 'FINANCE, ACCOUNTING, & TAX' });
+  }
+  return map;
+}
+
+async function resolveEffectiveDept(req, requestedDeptCode = null, { allowOverrideForFinance = false } = {}) {
+  const scope = req?.bscScope || { canAccessAll: false, deptCode: null };
+  const isFinance = canManageFinanceData(scope);
+  const deptMap = await getDepartmentsMap();
+
+  let deptCode = scope.deptCode ? normalizeDepartmentCodeAlias(scope.deptCode) : null;
+  if (allowOverrideForFinance && isFinance && requestedDeptCode && requestedDeptCode !== 'ALL') {
+    deptCode = normalizeDepartmentCodeAlias(requestedDeptCode) || deptCode;
+  }
+  if (!deptCode && isFinance) {
+    deptCode = 'F&A';
+  }
+  if (!deptCode || deptCode === '__UNASSIGNED__') {
+    deptCode = '__UNASSIGNED__';
+  }
+
+  const deptName = deptMap.get(deptCode)?.name || (deptCode === '__UNASSIGNED__' ? 'Belum Terpetakan' : deptCode);
+  return {
+    dept_code: deptCode,
+    dept_name: deptName,
+    is_finance: isFinance,
+    can_access_all: Boolean(scope.canAccessAll),
+    departments: Array.from(deptMap.values()),
+  };
+}
+
+/**
+ * Menarik kombinasi data Proyeksi PnL (/finance-budget/pnl/*), Actual Odoo (/odoo/api/accounts/profit-loss),
+ * dan fallback coa_master lokal. Di-cache 60 detik per tahun+bulan.
+ */
+async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', forceRefresh = false }) {
+  const y = Number(year) || new Date().getFullYear();
+  const m = Number(month) || 0;
+  const cacheKey = `${y}:${m}`;
+
+  if (!forceRefresh) {
+    const cached = upstreamCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+  }
+
+  const baseRoot = String(process.env.HEW_API_BASE_URL || 'https://herbaemas.com').replace(/\/+$/, '');
+  const odooBase = String(process.env.ODOO_API_URL || `${baseRoot}/odoo/api`).replace(/\/+$/, '');
+  const timeoutMs = Math.min(12000, Number(process.env.ODOO_API_TIMEOUT_MS || 10000));
+
+  let tokenHeader = authHeader;
+  if (!tokenHeader) {
+    try {
+      const token = await loginHewMain();
+      if (token) tokenHeader = `Bearer ${token}`;
+    } catch {
+      // continue without token
+    }
+  }
+
+  const headers = {
+    Accept: 'application/json',
+    ...(tokenHeader ? { Authorization: tokenHeader } : {}),
+  };
+
+  const range = dateRangeForYearMonth(y, m);
+
+  const [coaMasterRowsRes, salesRes, costsRes, varianceRes, odooPnlRes] = await Promise.all([
+    pool.query(`SELECT * FROM coa_master WHERE statement_type = 'PNL' AND is_active = 1 ORDER BY coa_code ASC`),
+    fetchJsonSafe(`${baseRoot}/finance-budget/pnl/sales?year=${y}`, headers, timeoutMs),
+    fetchJsonSafe(`${baseRoot}/finance-budget/pnl/costs?year=${y}`, headers, timeoutMs),
+    fetchJsonSafe(`${baseRoot}/finance-budget/pnl/variance?year=${y}`, headers, timeoutMs),
+    fetchJsonSafe(
+      `${odooBase}/accounts/profit-loss?date_from=${range.dateFrom}&date_to=${range.dateTo}`,
+      headers,
+      timeoutMs,
+    ),
+  ]);
+
+  const coaMasterRows = coaMasterRowsRes[0] || [];
+  const coaMasterMap = new Map(coaMasterRows.map((r) => [String(r.coa_code).trim(), r]));
+
+  const mergedAccountsMap = new Map();
+
+  // 1. Seed from upstream PnL Sales Budget
+  const salesAccounts = Array.isArray(salesRes.json?.data?.accounts)
+    ? salesRes.json.data.accounts
+    : [];
+  for (const acc of salesAccounts) {
+    const code = String(acc.account_code || acc.coa_code || '').trim();
+    if (!code) continue;
+    const master = coaMasterMap.get(code) || null;
+    mergedAccountsMap.set(code, {
+      coa_code: code,
+      coa_name: acc.account_name || acc.coa_name || master?.coa_name || code,
+      account_group: acc.section || acc.category || master?.account_group || 'Pendapatan',
+      monthly_projection: extractAccountMonthlyProjection(acc),
+      allocations: resolveAccountAllocations(acc, master),
+      source: 'PNL_SALES',
+    });
+  }
+
+  // 2. Merge from upstream PnL Cost Budget (includes department allocations!)
+  const costAccounts = Array.isArray(costsRes.json?.data?.accounts)
+    ? costsRes.json.data.accounts
+    : [];
+  for (const acc of costAccounts) {
+    const code = String(acc.account_code || acc.coa_code || '').trim();
+    if (!code) continue;
+    const master = coaMasterMap.get(code) || null;
+    mergedAccountsMap.set(code, {
+      coa_code: code,
+      coa_name: acc.account_name || acc.coa_name || master?.coa_name || code,
+      account_group: acc.section || acc.category || master?.account_group || 'Beban Operasional',
+      monthly_projection: extractAccountMonthlyProjection(acc),
+      allocations: resolveAccountAllocations(acc, master),
+      source: 'PNL_COSTS',
+    });
+  }
+
+  // 3. Extract Odoo Actuals by CoA code
+  const actualByCoa = new Map();
+  const odooPayload = odooPnlRes.json?.data || odooPnlRes.json || {};
+  const odooAccounts = Array.isArray(odooPayload?.accounts) ? odooPayload.accounts : [];
+  for (const oa of odooAccounts) {
+    const code = String(oa?.code || oa?.account_code || '').trim();
+    if (!code) continue;
+    const amount = Math.abs(Number(oa?.amount ?? oa?.balance ?? oa?.raw_balance ?? 0) || 0);
+    actualByCoa.set(code, (actualByCoa.get(code) || 0) + amount);
+
+    // Ensure actual accounts not in PnL budget still appear in LK Finance (and Dept if mapped in coa_master)
+    if (!mergedAccountsMap.has(code)) {
+      const master = coaMasterMap.get(code) || null;
+      mergedAccountsMap.set(code, {
+        coa_code: code,
+        coa_name: oa?.name || master?.coa_name || code,
+        account_group: master?.account_group || oa?.category || 'Operasional',
+        monthly_projection: new Array(12).fill(0),
+        allocations: resolveAccountAllocations(null, master),
+        source: 'ODOO_ONLY',
+      });
+    }
+  }
+
+  // 4. Ensure all active local coa_master PNL accounts exist so departments always have selectable CoAs
+  for (const master of coaMasterRows) {
+    const code = String(master.coa_code || '').trim();
+    if (!code || mergedAccountsMap.has(code)) continue;
+    mergedAccountsMap.set(code, {
+      coa_code: code,
+      coa_name: master.coa_name || code,
+      account_group: master.account_group || 'Operasional',
+      monthly_projection: new Array(12).fill(0),
+      allocations: resolveAccountAllocations(null, master),
+      source: 'COA_MASTER',
+    });
+  }
+
+  const data = {
+    year: y,
+    month: m,
+    range,
+    accounts: Array.from(mergedAccountsMap.values()),
+    actualByCoa,
+    upstreamVariance: varianceRes.ok && varianceRes.json?.data ? varianceRes.json.data : null,
+    odooSummary: odooPayload?.summary || null,
+    sources: {
+      pnl_sales_ok: Boolean(salesRes.ok && salesAccounts.length > 0),
+      pnl_costs_ok: Boolean(costsRes.ok && costAccounts.length > 0),
+      odoo_actual_ok: Boolean(odooPnlRes.ok && odooAccounts.length > 0),
+      coa_master_count: coaMasterRows.length,
+    },
+  };
+
+  upstreamCache.set(cacheKey, { data, expiresAt: Date.now() + UPSTREAM_TTL_MS });
+  return data;
+}
+
+export async function getBudgetContext(req, { year, month = 0, deptCode = null } = {}) {
+  const y = Number(year) || new Date().getFullYear();
+  const m = Number(month) || 0;
+  const actorDept = await resolveEffectiveDept(req, deptCode, { allowOverrideForFinance: true });
+  const authHeader = req?.headers?.authorization || '';
+
+  const [upstream, [adjRows]] = await Promise.all([
+    loadUpstreamBudgetAndActual({ year: y, month: m, authHeader }),
+    pool.query(`SELECT * FROM budget_adjustments WHERE fiscal_year = ? AND status = 'APPROVED'`, [y]),
+  ]);
+
+  const impact = computeApprovedAdjustmentImpact(adjRows, {
+    deptCode: actorDept.dept_code !== '__UNASSIGNED__' ? actorDept.dept_code : null,
+    year: y,
+    month: m,
+  });
+
+  const lkDept = buildLkComparisonRows({
+    accounts: upstream.accounts,
+    actualByCoa: upstream.actualByCoa,
+    adjustmentImpact: impact,
+    month: m,
+    deptCode: actorDept.dept_code !== '__UNASSIGNED__' ? actorDept.dept_code : null,
+  });
+
+  // For transfer/topup dropdowns, only cost accounts owned by this department (or all cost accounts if none mapped yet)
+  const deptCostAccounts = lkDept.rows.filter((r) => r.is_cost);
+  const allCostAccounts = upstream.accounts
+    .filter((a) => !String(a.coa_code).startsWith('4') && !String(a.coa_code).startsWith('8'))
+    .map((a) => ({
+      coa_code: a.coa_code,
+      coa_name: a.coa_name,
+      account_group: a.account_group,
+      effective_projection: 0,
+      actual_amount: 0,
+      variance_idr: 0,
+    }));
+
+  return {
+    year: y,
+    month: m,
+    default_period: currentPeriod(),
+    default_next_period: nextMonthPeriod(),
+    user: {
+      username: req?.user?.username || 'unknown',
+      dept_code: actorDept.dept_code,
+      dept_name: actorDept.dept_name,
+      is_finance: actorDept.is_finance,
+      can_access_all: actorDept.can_access_all,
+    },
+    departments: actorDept.departments,
+    dept_accounts: deptCostAccounts.length > 0 ? deptCostAccounts : allCostAccounts,
+    has_strict_dept_mapping: deptCostAccounts.length > 0,
+    sources: upstream.sources,
+  };
+}
+
+export async function getDepartmentLkComparison(
+  req,
+  { year, month = 0, deptCode = null, search = '', forceRefresh = false } = {},
+) {
+  const y = Number(year) || new Date().getFullYear();
+  const m = Number(month) || 0;
+  // Non-Finance users are STRICTLY locked to their own department!
+  const actorDept = await resolveEffectiveDept(req, deptCode, { allowOverrideForFinance: true });
+  const authHeader = req?.headers?.authorization || '';
+
+  if (actorDept.dept_code === '__UNASSIGNED__') {
+    return {
+      scope_mode: 'DEPARTMENT',
+      year: y,
+      month: m,
+      dept_code: '__UNASSIGNED__',
+      dept_name: 'Departemen Belum Terpetakan',
+      is_finance: actorDept.is_finance,
+      departments: actorDept.departments,
+      rows: [],
+      summary: {
+        revenue_projection: 0,
+        revenue_actual: 0,
+        cost_base_projection: 0,
+        cost_net_adjustment: 0,
+        cost_effective_projection: 0,
+        cost_actual: 0,
+        cost_variance_idr: 0,
+        cost_utilization_pct: 0,
+        topup_total: 0,
+        transfer_total: 0,
+        over_budget_count: 0,
+        warning_count: 0,
+        account_count: 0,
+      },
+      adjustments_applied: [],
+      sources: {},
+    };
+  }
+
+  const [upstream, [adjRows]] = await Promise.all([
+    loadUpstreamBudgetAndActual({ year: y, month: m, authHeader, forceRefresh }),
+    pool.query(
+      `SELECT * FROM budget_adjustments WHERE fiscal_year = ? AND dept_code = ? AND status = 'APPROVED' ORDER BY reviewed_at DESC, id DESC`,
+      [y, actorDept.dept_code],
+    ),
+  ]);
+
+  const impact = computeApprovedAdjustmentImpact(adjRows, {
+    deptCode: actorDept.dept_code,
+    year: y,
+    month: m,
+  });
+
+  const comparison = buildLkComparisonRows({
+    accounts: upstream.accounts,
+    actualByCoa: upstream.actualByCoa,
+    adjustmentImpact: impact,
+    month: m,
+    deptCode: actorDept.dept_code,
+  });
+
+  const q = String(search || '').trim().toLowerCase();
+  const filteredRows = q
+    ? comparison.rows.filter((r) =>
+        `${r.coa_code} ${r.coa_name} ${r.account_group}`.toLowerCase().includes(q),
+      )
+    : comparison.rows;
+
+  return {
+    scope_mode: 'DEPARTMENT',
+    year: y,
+    month: m,
+    range: upstream.range,
+    dept_code: actorDept.dept_code,
+    dept_name: actorDept.dept_name,
+    is_finance: actorDept.is_finance,
+    departments: actorDept.departments,
+    rows: filteredRows,
+    summary: comparison.summary,
+    adjustments_applied: adjRows.map((a) => ({
+      id: Number(a.id),
+      request_no: a.request_no,
+      adjustment_type: a.adjustment_type,
+      period: a.period,
+      source_coa_code: a.source_coa_code,
+      target_coa_code: a.target_coa_code,
+      amount_idr: Number(a.amount_idr),
+      reviewed_at: a.reviewed_at,
+    })),
+    sources: upstream.sources,
+  };
+}
+
+export async function getFinanceFullLkComparison(
+  req,
+  { year, month = 0, deptFilter = 'ALL', search = '', forceRefresh = false } = {},
+) {
+  const y = Number(year) || new Date().getFullYear();
+  const m = Number(month) || 0;
+  const authHeader = req?.headers?.authorization || '';
+  const deptMap = await getDepartmentsMap();
+
+  const [upstream, [adjRows]] = await Promise.all([
+    loadUpstreamBudgetAndActual({ year: y, month: m, authHeader, forceRefresh }),
+    pool.query(`SELECT * FROM budget_adjustments WHERE fiscal_year = ? AND status = 'APPROVED'`, [y]),
+  ]);
+
+  const filterDept =
+    deptFilter && deptFilter !== 'ALL' ? normalizeDepartmentCodeAlias(deptFilter) : null;
+
+  const impact = computeApprovedAdjustmentImpact(adjRows, {
+    deptCode: filterDept,
+    year: y,
+    month: m,
+  });
+
+  const comparison = buildLkComparisonRows({
+    accounts: upstream.accounts,
+    actualByCoa: upstream.actualByCoa,
+    adjustmentImpact: impact,
+    month: m,
+    deptCode: filterDept,
+  });
+
+  // Build Department Breakdown Summary across all departments
+  const departmentBreakdown = [];
+  for (const dept of deptMap.values()) {
+    const deptImpact = computeApprovedAdjustmentImpact(adjRows, {
+      deptCode: dept.dept_code,
+      year: y,
+      month: m,
+    });
+    const deptLk = buildLkComparisonRows({
+      accounts: upstream.accounts,
+      actualByCoa: upstream.actualByCoa,
+      adjustmentImpact: deptImpact,
+      month: m,
+      deptCode: dept.dept_code,
+    });
+    departmentBreakdown.push({
+      dept_code: dept.dept_code,
+      dept_name: dept.name,
+      account_count: deptLk.summary.account_count,
+      base_projection: deptLk.summary.cost_base_projection,
+      net_adjustment: deptLk.summary.cost_net_adjustment,
+      effective_projection: deptLk.summary.cost_effective_projection,
+      actual_amount: deptLk.summary.cost_actual,
+      variance_idr: deptLk.summary.cost_variance_idr,
+      utilization_pct: deptLk.summary.cost_utilization_pct,
+      over_budget_count: deptLk.summary.over_budget_count,
+    });
+  }
+
+  const q = String(search || '').trim().toLowerCase();
+  const filteredRows = q
+    ? comparison.rows.filter((r) =>
+        `${r.coa_code} ${r.coa_name} ${r.account_group} ${(r.owner_depts || []).join(' ')}`
+          .toLowerCase()
+          .includes(q),
+      )
+    : comparison.rows;
+
+  return {
+    scope_mode: 'FINANCE',
+    year: y,
+    month: m,
+    range: upstream.range,
+    dept_filter: filterDept || 'ALL',
+    departments: Array.from(deptMap.values()),
+    rows: filteredRows,
+    summary: comparison.summary,
+    department_breakdown: departmentBreakdown,
+    upstream_variance: upstream.upstreamVariance,
+    odoo_summary: upstream.odooSummary,
+    sources: upstream.sources,
+  };
+}
+
+export async function listAdjustments(
+  req,
+  { type = 'ALL', status = 'ALL', year = null, period = '', deptCode = 'ALL', scope = 'mine' } = {},
+) {
+  const actorDept = await resolveEffectiveDept(req, null, { allowOverrideForFinance: false });
+  const isFinanceAllView = actorDept.is_finance && scope === 'all';
+
+  const conditions = [];
+  const params = [];
+
+  if (!isFinanceAllView) {
+    conditions.push('dept_code = ?');
+    params.push(actorDept.dept_code);
+  } else if (deptCode && deptCode !== 'ALL') {
+    conditions.push('dept_code = ?');
+    params.push(normalizeDepartmentCodeAlias(deptCode) || deptCode);
+  }
+
+  const normType = String(type || 'ALL').toUpperCase();
+  if (ALLOWED_ADJUSTMENT_TYPES.has(normType)) {
+    conditions.push('adjustment_type = ?');
+    params.push(normType);
+  }
+
+  const normStatus = String(status || 'ALL').toUpperCase();
+  if (normStatus !== 'ALL') {
+    conditions.push('status = ?');
+    params.push(normStatus);
+  }
+
+  if (year && Number.isInteger(Number(year))) {
+    conditions.push('fiscal_year = ?');
+    params.push(Number(year));
+  }
+
+  if (period && isValidPeriod(period)) {
+    conditions.push('period = ?');
+    params.push(period);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const [rows] = await pool.query(
+    `SELECT * FROM budget_adjustments ${where} ORDER BY FIELD(status, 'PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'), id DESC LIMIT 200`,
+    params,
+  );
+
+  // Summary counts
+  const sumCond = !isFinanceAllView ? 'WHERE dept_code = ?' : '';
+  const sumParams = !isFinanceAllView ? [actorDept.dept_code] : [];
+  const [[stats]] = await pool.query(
+    `SELECT
+       SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending_count,
+       SUM(CASE WHEN status = 'PENDING' AND adjustment_type = 'TOP_UP' THEN 1 ELSE 0 END) AS pending_topup,
+       SUM(CASE WHEN status = 'PENDING' AND adjustment_type = 'TRANSFER' THEN 1 ELSE 0 END) AS pending_transfer,
+       SUM(CASE WHEN status = 'PENDING' THEN amount_idr ELSE 0 END) AS pending_amount,
+       SUM(CASE WHEN status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_count,
+       SUM(CASE WHEN status = 'APPROVED' AND adjustment_type = 'TOP_UP' THEN amount_idr ELSE 0 END) AS approved_topup_amount,
+       SUM(CASE WHEN status = 'APPROVED' AND adjustment_type = 'TRANSFER' THEN amount_idr ELSE 0 END) AS approved_transfer_amount,
+       SUM(CASE WHEN status = 'REJECTED' THEN 1 ELSE 0 END) AS rejected_count
+     FROM budget_adjustments ${sumCond}`,
+    sumParams,
+  );
+
+  return {
+    user_dept: {
+      dept_code: actorDept.dept_code,
+      dept_name: actorDept.dept_name,
+      is_finance: actorDept.is_finance,
+    },
+    departments: actorDept.departments,
+    stats: {
+      pending_count: Number(stats?.pending_count || 0),
+      pending_topup: Number(stats?.pending_topup || 0),
+      pending_transfer: Number(stats?.pending_transfer || 0),
+      pending_amount: Number(stats?.pending_amount || 0),
+      approved_count: Number(stats?.approved_count || 0),
+      approved_topup_amount: Number(stats?.approved_topup_amount || 0),
+      approved_transfer_amount: Number(stats?.approved_transfer_amount || 0),
+      rejected_count: Number(stats?.rejected_count || 0),
+    },
+    items: rows.map((r) => ({
+      ...r,
+      id: Number(r.id),
+      fiscal_year: Number(r.fiscal_year),
+      amount_idr: Number(r.amount_idr),
+    })),
+  };
+}
+
+async function nextSequenceForTable(tableName, prefix, period) {
+  const likePattern = `${prefix}-${String(period).replace('-', '')}-%`;
+  const [[row]] = await pool.query(
+    `SELECT COUNT(*) AS cnt FROM \`${tableName}\` WHERE request_no LIKE ?`,
+    [likePattern],
+  );
+  return Number(row?.cnt || 0) + 1;
+}
+
+export async function createAdjustment(payload = {}, req = null) {
+  const adjustmentType = String(payload.adjustment_type || '').trim().toUpperCase();
+  if (!ALLOWED_ADJUSTMENT_TYPES.has(adjustmentType)) {
+    const err = new Error('Jenis pengajuan tidak valid (gunakan TOP_UP atau TRANSFER).');
+    err.status = 400;
+    throw err;
+  }
+
+  const period = isValidPeriod(payload.period) ? String(payload.period).trim() : currentPeriod();
+  const ym = periodToYearMonth(period);
+  const actor = String(req?.user?.username || 'user');
+  const actorDept = await resolveEffectiveDept(req, payload.dept_code || null, {
+    allowOverrideForFinance: true,
+  });
+
+  if (actorDept.dept_code === '__UNASSIGNED__') {
+    const err = new Error('Departemen akun Anda belum terpetakan. Hubungi administrator.');
+    err.status = 400;
+    throw err;
+  }
+
+  const amount = Number(payload.amount_idr);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    const err = new Error('Nominal pengajuan harus lebih besar dari 0.');
+    err.status = 400;
+    throw err;
+  }
+
+  const reason = String(payload.reason || '').trim();
+  if (reason.length < 5) {
+    const err = new Error('Alasan / justifikasi pengajuan wajib diisi (minimal 5 karakter).');
+    err.status = 400;
+    throw err;
+  }
+
+  const targetCoaCode = String(payload.target_coa_code || '').trim().slice(0, 40);
+  const targetCoaName = String(payload.target_coa_name || targetCoaCode).trim().slice(0, 255);
+  if (!targetCoaCode) {
+    const err = new Error('Akun CoA tujuan wajib dipilih.');
+    err.status = 400;
+    throw err;
+  }
+
+  let sourceCoaCode = null;
+  let sourceCoaName = null;
+
+  if (adjustmentType === 'TRANSFER') {
+    // Strictly validate same-department transfer!
+    const ctx = await getBudgetContext(req, {
+      year: ym.year,
+      month: 0,
+      deptCode: actorDept.dept_code,
+    });
+    const allowedSet = ctx.has_strict_dept_mapping
+      ? new Set(ctx.dept_accounts.map((a) => String(a.coa_code).trim()))
+      : null;
+
+    const check = validateSameDepartmentTransfer({
+      requesterDeptCode: actorDept.dept_code,
+      requestedDeptCode: payload.target_dept_code || payload.source_dept_code || null,
+      sourceCoaCode: payload.source_coa_code,
+      targetCoaCode,
+      amountIdr: amount,
+      allowedDeptCoaCodes: allowedSet,
+    });
+
+    if (!check.ok) {
+      const err = new Error(check.message);
+      err.status = 400;
+      throw err;
+    }
+
+    sourceCoaCode = check.source_coa_code.slice(0, 40);
+    sourceCoaName = String(payload.source_coa_name || sourceCoaCode).trim().slice(0, 255);
+  }
+
+  const prefix = adjustmentType === 'TOP_UP' ? 'TU' : 'AB';
+  const referenceNote = payload.reference_note ? String(payload.reference_note).trim().slice(0, 255) : null;
+
+  let insertedId = null;
+  let requestNo = '';
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const seq = (await nextSequenceForTable('budget_adjustments', prefix, period)) + attempt;
+    requestNo = generateRequestNo(prefix, period, seq);
+    try {
+      const [res] = await pool.query(
+        `INSERT INTO budget_adjustments
+           (request_no, adjustment_type, dept_code, dept_name, fiscal_year, period,
+            source_coa_code, source_coa_name, target_coa_code, target_coa_name,
+            amount_idr, reason, reference_note, status, requested_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)`,
+        [
+          requestNo,
+          adjustmentType,
+          actorDept.dept_code,
+          actorDept.dept_name,
+          ym.year,
+          period,
+          sourceCoaCode,
+          sourceCoaName,
+          targetCoaCode,
+          targetCoaName,
+          amount,
+          reason,
+          referenceNote,
+          actor,
+        ],
+      );
+      insertedId = res.insertId;
+      break;
+    } catch (err) {
+      if (err.code !== 'ER_DUP_ENTRY' || attempt === 4) throw err;
+    }
+  }
+
+  const [[created]] = await pool.query('SELECT * FROM budget_adjustments WHERE id = ?', [insertedId]);
+
+  await recordAuditLog({
+    req,
+    action: adjustmentType === 'TOP_UP' ? 'CREATE_TOP_UP' : 'CREATE_TRANSFER',
+    entityType: 'REPORTING_BUDGET',
+    entityId: created.request_no,
+    period,
+    summary:
+      adjustmentType === 'TOP_UP'
+        ? `Pengajuan Top Up ${created.request_no} (${actorDept.dept_code}) CoA ${targetCoaCode} sebesar Rp ${amount.toLocaleString('id-ID')}`
+        : `Pengajuan Alih Budget ${created.request_no} (${actorDept.dept_code}) ${sourceCoaCode} -> ${targetCoaCode} sebesar Rp ${amount.toLocaleString('id-ID')}`,
+    after: { ...created, amount_idr: Number(created.amount_idr) },
+  });
+
+  return { ...created, id: Number(created.id), amount_idr: Number(created.amount_idr) };
+}
+
+export async function cancelAdjustment(id, req = null) {
+  const numId = Number(id);
+  const [[existing]] = await pool.query('SELECT * FROM budget_adjustments WHERE id = ?', [numId]);
+  if (!existing) {
+    const err = new Error('Pengajuan tidak ditemukan.');
+    err.status = 404;
+    throw err;
+  }
+
+  const actorDept = await resolveEffectiveDept(req);
+  if (!actorDept.is_finance && existing.dept_code !== actorDept.dept_code) {
+    const err = new Error('Anda hanya dapat membatalkan pengajuan milik departemen sendiri.');
+    err.status = 403;
+    throw err;
+  }
+
+  if (existing.status !== 'PENDING') {
+    const err = new Error('Hanya pengajuan berstatus PENDING yang dapat dibatalkan.');
+    err.status = 400;
+    throw err;
+  }
+
+  await pool.query(`UPDATE budget_adjustments SET status = 'CANCELLED' WHERE id = ?`, [numId]);
+  const [[updated]] = await pool.query('SELECT * FROM budget_adjustments WHERE id = ?', [numId]);
+
+  await recordAuditLog({
+    req,
+    action: 'CANCEL_ADJUSTMENT',
+    entityType: 'REPORTING_BUDGET',
+    entityId: existing.request_no,
+    period: existing.period,
+    summary: `Pembatalan pengajuan ${existing.request_no}`,
+    before: { status: existing.status },
+    after: { status: 'CANCELLED' },
+  });
+
+  return { ...updated, id: Number(updated.id), amount_idr: Number(updated.amount_idr) };
+}
+
+export async function reviewAdjustment(id, { decision, review_notes = '' } = {}, req = null) {
+  const numId = Number(id);
+  const normDecision = String(decision || '').trim().toUpperCase();
+  if (normDecision !== 'APPROVED' && normDecision !== 'REJECTED') {
+    const err = new Error('Keputusan review harus APPROVED atau REJECTED.');
+    err.status = 400;
+    throw err;
+  }
+
+  const notes = String(review_notes || '').trim().slice(0, 500);
+  if (normDecision === 'REJECTED' && !notes) {
+    const err = new Error('Alasan penolakan wajib diisi.');
+    err.status = 400;
+    throw err;
+  }
+
+  const [[existing]] = await pool.query('SELECT * FROM budget_adjustments WHERE id = ?', [numId]);
+  if (!existing) {
+    const err = new Error('Pengajuan tidak ditemukan.');
+    err.status = 404;
+    throw err;
+  }
+  if (existing.status !== 'PENDING') {
+    const err = new Error(`Pengajuan ini sudah diproses dengan status ${existing.status}.`);
+    err.status = 400;
+    throw err;
+  }
+
+  const reviewer = String(req?.user?.username || 'finance');
+  await pool.query(
+    `UPDATE budget_adjustments
+     SET status = ?, reviewed_by = ?, reviewed_at = NOW(), review_notes = ?
+     WHERE id = ?`,
+    [normDecision, reviewer, notes || null, numId],
+  );
+
+  const [[updated]] = await pool.query('SELECT * FROM budget_adjustments WHERE id = ?', [numId]);
+
+  await recordAuditLog({
+    req,
+    action: normDecision === 'APPROVED' ? 'APPROVE_ADJUSTMENT' : 'REJECT_ADJUSTMENT',
+    entityType: 'REPORTING_BUDGET',
+    entityId: existing.request_no,
+    period: existing.period,
+    summary: `${normDecision === 'APPROVED' ? 'Menyetujui' : 'Menolak'} ${existing.adjustment_type} ${existing.request_no} (${existing.dept_code})${notes ? `: ${notes}` : ''}`,
+    before: { status: 'PENDING' },
+    after: { status: normDecision, reviewed_by: reviewer, review_notes: notes || null },
+  });
+
+  return { ...updated, id: Number(updated.id), amount_idr: Number(updated.amount_idr) };
+}
+
+export async function listNonRegularRequests(
+  req,
+  { targetPeriod = '', status = 'ALL', urgency = 'ALL', deptCode = 'ALL', search = '' } = {},
+) {
+  const actorDept = await resolveEffectiveDept(req, null, { allowOverrideForFinance: false });
+  const isFinance = actorDept.is_finance;
+
+  const conditions = [];
+  const params = [];
+
+  if (!isFinance) {
+    conditions.push('dept_code = ?');
+    params.push(actorDept.dept_code);
+  } else if (deptCode && deptCode !== 'ALL') {
+    conditions.push('dept_code = ?');
+    params.push(normalizeDepartmentCodeAlias(deptCode) || deptCode);
+  }
+
+  if (targetPeriod && targetPeriod !== 'ALL' && isValidPeriod(targetPeriod)) {
+    conditions.push('target_period = ?');
+    params.push(targetPeriod);
+  }
+
+  const normStatus = String(status || 'ALL').toUpperCase();
+  if (ALLOWED_REQUEST_STATUSES.has(normStatus)) {
+    conditions.push('status = ?');
+    params.push(normStatus);
+  }
+
+  const normUrgency = String(urgency || 'ALL').toUpperCase();
+  if (ALLOWED_REQUEST_URGENCIES.has(normUrgency)) {
+    conditions.push('urgency = ?');
+    params.push(normUrgency);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const [rows] = await pool.query(
+    `SELECT * FROM budget_non_regular_requests ${where}
+     ORDER BY target_period DESC, FIELD(urgency, 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'), id DESC
+     LIMIT 300`,
+    params,
+  );
+
+  const q = String(search || '').trim().toLowerCase();
+  const formatted = rows
+    .map((r) => ({
+      ...r,
+      id: Number(r.id),
+      estimated_amount_idr: Number(r.estimated_amount_idr),
+      expected_date: formatSqlDate(r.expected_date, null),
+    }))
+    .filter((r) => {
+      if (!q) return true;
+      return `${r.request_no} ${r.dept_code} ${r.dept_name} ${r.title} ${r.category} ${r.coa_code || ''} ${r.description}`
+        .toLowerCase()
+        .includes(q);
+    });
+
+  // Aggregated cashflow summary (especially helpful for Finance planning next month's budget!)
+  const byDeptMap = new Map();
+  let totalEstimated = 0;
+  let plannedEstimated = 0;
+  let submittedCount = 0;
+  let criticalHighCount = 0;
+
+  for (const item of formatted) {
+    if (item.status !== 'REJECTED') {
+      totalEstimated += item.estimated_amount_idr;
+    }
+    if (item.status === 'PLANNED') {
+      plannedEstimated += item.estimated_amount_idr;
+    }
+    if (item.status === 'SUBMITTED') submittedCount += 1;
+    if (item.urgency === 'CRITICAL' || item.urgency === 'HIGH') criticalHighCount += 1;
+
+    if (!byDeptMap.has(item.dept_code)) {
+      byDeptMap.set(item.dept_code, {
+        dept_code: item.dept_code,
+        dept_name: item.dept_name || item.dept_code,
+        request_count: 0,
+        total_amount_idr: 0,
+        planned_amount_idr: 0,
+      });
+    }
+    const bucket = byDeptMap.get(item.dept_code);
+    bucket.request_count += 1;
+    if (item.status !== 'REJECTED') bucket.total_amount_idr += item.estimated_amount_idr;
+    if (item.status === 'PLANNED') bucket.planned_amount_idr += item.estimated_amount_idr;
+  }
+
+  return {
+    default_target_period: nextMonthPeriod(),
+    user_dept: {
+      dept_code: actorDept.dept_code,
+      dept_name: actorDept.dept_name,
+      is_finance: isFinance,
+    },
+    departments: actorDept.departments,
+    summary: {
+      total_requests: formatted.length,
+      submitted_count: submittedCount,
+      critical_high_count: criticalHighCount,
+      total_estimated_idr: Number(totalEstimated.toFixed(2)),
+      planned_estimated_idr: Number(plannedEstimated.toFixed(2)),
+    },
+    department_summary: Array.from(byDeptMap.values()).sort(
+      (a, b) => b.total_amount_idr - a.total_amount_idr,
+    ),
+    items: formatted,
+  };
+}
+
+export async function createNonRegularRequest(payload = {}, req = null) {
+  const actor = String(req?.user?.username || 'user');
+  const actorDept = await resolveEffectiveDept(req, payload.dept_code || null, {
+    allowOverrideForFinance: true,
+  });
+
+  if (actorDept.dept_code === '__UNASSIGNED__') {
+    const err = new Error('Departemen akun Anda belum terpetakan. Hubungi administrator.');
+    err.status = 400;
+    throw err;
+  }
+
+  const targetPeriod = isValidPeriod(payload.target_period)
+    ? String(payload.target_period).trim()
+    : nextMonthPeriod();
+  const title = String(payload.title || '').trim().slice(0, 200);
+  if (title.length < 3) {
+    const err = new Error('Judul kebutuhan pengeluaran non-reguler wajib diisi (minimal 3 karakter).');
+    err.status = 400;
+    throw err;
+  }
+
+  const amount = Number(payload.estimated_amount_idr);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    const err = new Error('Estimasi nominal pengeluaran harus lebih besar dari 0.');
+    err.status = 400;
+    throw err;
+  }
+
+  const description = String(payload.description || '').trim();
+  if (description.length < 5) {
+    const err = new Error('Penjelasan / alasan pengeluaran non-reguler wajib diisi.');
+    err.status = 400;
+    throw err;
+  }
+
+  const rawCat = String(payload.category || 'OPERASIONAL').trim().toUpperCase();
+  const category = ALLOWED_REQUEST_CATEGORIES.has(rawCat) ? rawCat : 'LAINNYA';
+  const rawUrg = String(payload.urgency || 'MEDIUM').trim().toUpperCase();
+  const urgency = ALLOWED_REQUEST_URGENCIES.has(rawUrg) ? rawUrg : 'MEDIUM';
+  const coaCode = payload.coa_code ? String(payload.coa_code).trim().slice(0, 40) : null;
+  const coaName = payload.coa_name ? String(payload.coa_name).trim().slice(0, 255) : coaCode;
+  const expectedDate = formatSqlDate(payload.expected_date, null);
+
+  let insertedId = null;
+  let requestNo = '';
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const seq = (await nextSequenceForTable('budget_non_regular_requests', 'NR', targetPeriod)) + attempt;
+    requestNo = generateRequestNo('NR', targetPeriod, seq);
+    try {
+      const [res] = await pool.query(
+        `INSERT INTO budget_non_regular_requests
+           (request_no, dept_code, dept_name, target_period, title, category,
+            coa_code, coa_name, estimated_amount_idr, urgency, expected_date, description,
+            status, requested_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED', ?)`,
+        [
+          requestNo,
+          actorDept.dept_code,
+          actorDept.dept_name,
+          targetPeriod,
+          title,
+          category,
+          coaCode,
+          coaName,
+          amount,
+          urgency,
+          expectedDate,
+          description,
+          actor,
+        ],
+      );
+      insertedId = res.insertId;
+      break;
+    } catch (err) {
+      if (err.code !== 'ER_DUP_ENTRY' || attempt === 4) throw err;
+    }
+  }
+
+  const [[created]] = await pool.query('SELECT * FROM budget_non_regular_requests WHERE id = ?', [
+    insertedId,
+  ]);
+
+  await recordAuditLog({
+    req,
+    action: 'CREATE_NON_REGULAR_REQUEST',
+    entityType: 'REPORTING_BUDGET',
+    entityId: created.request_no,
+    period: targetPeriod,
+    summary: `Request pengeluaran non-reguler ${created.request_no} (${actorDept.dept_code}) untuk ${targetPeriod}: ${title}`,
+    after: { ...created, estimated_amount_idr: Number(created.estimated_amount_idr) },
+  });
+
+  return {
+    ...created,
+    id: Number(created.id),
+    estimated_amount_idr: Number(created.estimated_amount_idr),
+    expected_date: formatSqlDate(created.expected_date, null),
+  };
+}
+
+export async function updateNonRegularRequest(id, payload = {}, req = null) {
+  const numId = Number(id);
+  const [[existing]] = await pool.query('SELECT * FROM budget_non_regular_requests WHERE id = ?', [
+    numId,
+  ]);
+  if (!existing) {
+    const err = new Error('Data request pengeluaran tidak ditemukan.');
+    err.status = 404;
+    throw err;
+  }
+
+  const actorDept = await resolveEffectiveDept(req);
+  if (!actorDept.is_finance && existing.dept_code !== actorDept.dept_code) {
+    const err = new Error('Anda hanya dapat mengubah request milik departemen sendiri.');
+    err.status = 403;
+    throw err;
+  }
+  if (!actorDept.is_finance && existing.status !== 'SUBMITTED') {
+    const err = new Error('Request yang sudah ditinjau Finance tidak dapat diubah lagi.');
+    err.status = 400;
+    throw err;
+  }
+
+  const title = payload.title !== undefined ? String(payload.title).trim().slice(0, 200) : existing.title;
+  const targetPeriod =
+    payload.target_period && isValidPeriod(payload.target_period)
+      ? String(payload.target_period).trim()
+      : existing.target_period;
+  const amount =
+    payload.estimated_amount_idr !== undefined
+      ? Number(payload.estimated_amount_idr)
+      : Number(existing.estimated_amount_idr);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    const err = new Error('Estimasi nominal harus lebih besar dari 0.');
+    err.status = 400;
+    throw err;
+  }
+
+  const rawCat = String(payload.category || existing.category).trim().toUpperCase();
+  const category = ALLOWED_REQUEST_CATEGORIES.has(rawCat) ? rawCat : existing.category;
+  const rawUrg = String(payload.urgency || existing.urgency).trim().toUpperCase();
+  const urgency = ALLOWED_REQUEST_URGENCIES.has(rawUrg) ? rawUrg : existing.urgency;
+  const coaCode =
+    payload.coa_code !== undefined
+      ? String(payload.coa_code || '').trim().slice(0, 40) || null
+      : existing.coa_code;
+  const coaName =
+    payload.coa_name !== undefined
+      ? String(payload.coa_name || '').trim().slice(0, 255) || coaCode
+      : existing.coa_name;
+  const expectedDate =
+    payload.expected_date !== undefined
+      ? formatSqlDate(payload.expected_date, null)
+      : formatSqlDate(existing.expected_date, null);
+  const description =
+    payload.description !== undefined ? String(payload.description).trim() : existing.description;
+
+  await pool.query(
+    `UPDATE budget_non_regular_requests
+     SET target_period = ?, title = ?, category = ?, coa_code = ?, coa_name = ?,
+         estimated_amount_idr = ?, urgency = ?, expected_date = ?, description = ?
+     WHERE id = ?`,
+    [targetPeriod, title, category, coaCode, coaName, amount, urgency, expectedDate, description, numId],
+  );
+
+  const [[updated]] = await pool.query('SELECT * FROM budget_non_regular_requests WHERE id = ?', [
+    numId,
+  ]);
+  return {
+    ...updated,
+    id: Number(updated.id),
+    estimated_amount_idr: Number(updated.estimated_amount_idr),
+    expected_date: formatSqlDate(updated.expected_date, null),
+  };
+}
+
+export async function reviewNonRegularRequest(id, { status, finance_notes = '' } = {}, req = null) {
+  const numId = Number(id);
+  const normStatus = String(status || '').trim().toUpperCase();
+  if (!ALLOWED_REQUEST_STATUSES.has(normStatus) || normStatus === 'SUBMITTED') {
+    const err = new Error('Status tindak lanjut Finance harus REVIEWED, PLANNED, DEFERRED, atau REJECTED.');
+    err.status = 400;
+    throw err;
+  }
+
+  const [[existing]] = await pool.query('SELECT * FROM budget_non_regular_requests WHERE id = ?', [
+    numId,
+  ]);
+  if (!existing) {
+    const err = new Error('Data request pengeluaran tidak ditemukan.');
+    err.status = 404;
+    throw err;
+  }
+
+  const notes = String(finance_notes || '').trim().slice(0, 500);
+  if ((normStatus === 'REJECTED' || normStatus === 'DEFERRED') && !notes) {
+    const err = new Error('Catatan Finance wajib diisi untuk status Ditunda atau Ditolak.');
+    err.status = 400;
+    throw err;
+  }
+
+  const reviewer = String(req?.user?.username || 'finance');
+  await pool.query(
+    `UPDATE budget_non_regular_requests
+     SET status = ?, finance_notes = ?, finance_reviewed_by = ?, finance_reviewed_at = NOW()
+     WHERE id = ?`,
+    [normStatus, notes || null, reviewer, numId],
+  );
+
+  const [[updated]] = await pool.query('SELECT * FROM budget_non_regular_requests WHERE id = ?', [
+    numId,
+  ]);
+
+  await recordAuditLog({
+    req,
+    action: 'REVIEW_NON_REGULAR_REQUEST',
+    entityType: 'REPORTING_BUDGET',
+    entityId: existing.request_no,
+    period: existing.target_period,
+    summary: `Finance menandai request ${existing.request_no} (${existing.dept_code}) sebagai ${normStatus}${notes ? `: ${notes}` : ''}`,
+    before: { status: existing.status },
+    after: { status: normStatus, finance_notes: notes || null, finance_reviewed_by: reviewer },
+  });
+
+  return {
+    ...updated,
+    id: Number(updated.id),
+    estimated_amount_idr: Number(updated.estimated_amount_idr),
+    expected_date: formatSqlDate(updated.expected_date, null),
+  };
+}
