@@ -43,12 +43,17 @@ async function fetchJsonSafe(url, headers = {}, timeoutMs = 10000) {
   }
 }
 
+const EXCLUDED_BUDGET_DEPT_CODES = new Set(['OPS']);
+
 async function getDepartmentsMap() {
   const [rows] = await pool.query('SELECT dept_code, name FROM departments ORDER BY dept_code ASC');
   const map = new Map();
   for (const r of rows) {
-    const code = normalizeDepartmentCodeAlias(r.dept_code) || r.dept_code;
-    if (!map.has(code)) {
+    const rawCode = String(r.dept_code || '').trim().toUpperCase();
+    const code = normalizeDepartmentCodeAlias(rawCode) || rawCode;
+    if (!code || EXCLUDED_BUDGET_DEPT_CODES.has(code)) continue;
+    const isCanonicalRow = rawCode === code;
+    if (!map.has(code) || isCanonicalRow) {
       map.set(code, { dept_code: code, name: r.name });
     }
   }
