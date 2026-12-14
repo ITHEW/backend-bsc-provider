@@ -10,6 +10,7 @@ import {
   ALLOWED_REQUEST_CATEGORIES,
   ALLOWED_REQUEST_STATUSES,
   ALLOWED_REQUEST_URGENCIES,
+  aggregateLedgerByDepartment,
   buildLkComparisonRows,
   computeApprovedAdjustmentImpact,
   currentPeriod,
@@ -25,6 +26,7 @@ import {
 } from './reportingBudgetUtils.js';
 
 const upstreamCache = new Map();
+const ledgerSummaryCache = new Map();
 const UPSTREAM_TTL_MS = 60 * 1000;
 
 async function fetchJsonSafe(url, headers = {}, timeoutMs = 10000) {
@@ -230,29 +232,102 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
   return data;
 }
 
+/**
+ * Menarik realisasi per departemen (Analytic Distribution Odoo) dari /accounting/ledger-summary?year=YYYY.
+ * Digunakan oleh LK-Departemen agar realisasi murni dari transaksi departemen (bukan bagi rata P&L global)
+ * serta mendukung drill-down histori transaksi (BILL / Reference) per CoA.
+ */
+async function loadLedgerSummaryForYear({ year, authHeader = '', forceRefresh = false }) {
+  const y = Number(year) || new Date().getFullYear();
+  const cacheKey = `ledger:${y}`;
+
+  if (!forceRefresh) {
+    const cached = ledgerSummaryCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+  }
+
+  const baseRoot = String(process.env.HEW_API_BASE_URL || 'https://herbaemas.com').replace(/\/+$/, '');
+  const timeoutMs = Math.min(15000, Number(process.env.ODOO_API_TIMEOUT_MS || 12000));
+
+  let tokenHeader = authHeader;
+  if (!tokenHeader) {
+    try {
+      const token = await loginHewMain();
+      if (token) tokenHeader = `Bearer ${token}`;
+    } catch {
+      // continue without token
+    }
+  }
+
+  const headers = {
+    Accept: 'application/json',
+    ...(tokenHeader ? { Authorization: tokenHeader } : {}),
+  };
+
+  const res = await fetchJsonSafe(`${baseRoot}/accounting/ledger-summary?year=${y}`, headers, timeoutMs);
+  const rawRows = Array.isArray(res.json?.data?.rows)
+    ? res.json.data.rows
+    : Array.isArray(res.json?.data)
+      ? res.json.data
+      : Array.isArray(res.json?.rows)
+        ? res.json.rows
+        : Array.isArray(res.json)
+          ? res.json
+          : [];
+
+  const result = {
+    ok: Boolean(res.ok && res.json?.success !== false),
+    status: res.status,
+    payload: res.json,
+    rowCount: rawRows.length,
+  };
+
+  if (result.ok) {
+    ledgerSummaryCache.set(cacheKey, { data: result, expiresAt: Date.now() + UPSTREAM_TTL_MS });
+  }
+  return result;
+}
+
+function resolveDeptCostStatus(effectiveProjection, actualAmount, utilizationPct) {
+  if (effectiveProjection <= 0 && actualAmount <= 0) return 'NO_DATA';
+  if (actualAmount > effectiveProjection) return 'OVER_BUDGET';
+  if (utilizationPct >= 85) return 'WARNING';
+  return 'FAVORABLE';
+}
+
 export async function getBudgetContext(req, { year, month = 0, deptCode = null } = {}) {
   const y = Number(year) || new Date().getFullYear();
   const m = Number(month) || 0;
   const actorDept = await resolveEffectiveDept(req, deptCode, { allowOverrideForFinance: true });
   const authHeader = req?.headers?.authorization || '';
 
-  const [upstream, [adjRows]] = await Promise.all([
+  const [upstream, ledgerRes, [adjRows]] = await Promise.all([
     loadUpstreamBudgetAndActual({ year: y, month: m, authHeader }),
+    loadLedgerSummaryForYear({ year: y, authHeader }),
     pool.query(`SELECT * FROM budget_adjustments WHERE fiscal_year = ? AND status = 'APPROVED'`, [y]),
   ]);
 
+  const targetDeptCode = actorDept.dept_code !== '__UNASSIGNED__' ? actorDept.dept_code : null;
   const impact = computeApprovedAdjustmentImpact(adjRows, {
-    deptCode: actorDept.dept_code !== '__UNASSIGNED__' ? actorDept.dept_code : null,
+    deptCode: targetDeptCode,
     year: y,
     month: m,
   });
 
+  const ledgerByDept = ledgerRes.ok
+    ? aggregateLedgerByDepartment(ledgerRes.payload, { year: y, month: m })
+    : new Map();
+  const deptActualOverride = targetDeptCode ? ledgerByDept.get(targetDeptCode) || new Map() : null;
+
   const lkDept = buildLkComparisonRows({
     accounts: upstream.accounts,
     actualByCoa: upstream.actualByCoa,
+    actualByCoaOverride: deptActualOverride,
     adjustmentImpact: impact,
     month: m,
-    deptCode: actorDept.dept_code !== '__UNASSIGNED__' ? actorDept.dept_code : null,
+    deptCode: targetDeptCode,
   });
 
   // For transfer/topup dropdowns, only cost accounts owned by this department (or all cost accounts if none mapped yet)
@@ -283,7 +358,11 @@ export async function getBudgetContext(req, { year, month = 0, deptCode = null }
     departments: actorDept.departments,
     dept_accounts: deptCostAccounts.length > 0 ? deptCostAccounts : allCostAccounts,
     has_strict_dept_mapping: deptCostAccounts.length > 0,
-    sources: upstream.sources,
+    sources: {
+      ...upstream.sources,
+      ledger_analytic_ok: ledgerRes.ok,
+      realization_mode: 'ANALYTIC_LEDGER',
+    },
   };
 }
 
@@ -297,15 +376,20 @@ export async function getDepartmentLkComparison(
   const actorDept = await resolveEffectiveDept(req, deptCode, { allowOverrideForFinance: true });
   const authHeader = req?.headers?.authorization || '';
 
-  if (actorDept.dept_code === '__UNASSIGNED__') {
+  const requestedStr = String(deptCode || '').trim().toUpperCase();
+  const isFinanceAllDepts = actorDept.is_finance && (!requestedStr || requestedStr === 'ALL');
+
+  if (!isFinanceAllDepts && actorDept.dept_code === '__UNASSIGNED__') {
     return {
       scope_mode: 'DEPARTMENT',
       year: y,
       month: m,
       dept_code: '__UNASSIGNED__',
       dept_name: 'Departemen Belum Terpetakan',
+      dept_filter: '__UNASSIGNED__',
       is_finance: actorDept.is_finance,
       departments: actorDept.departments,
+      departments_data: [],
       rows: [],
       summary: {
         revenue_projection: 0,
@@ -318,66 +402,233 @@ export async function getDepartmentLkComparison(
         cost_utilization_pct: 0,
         topup_total: 0,
         transfer_total: 0,
+        transaction_count: 0,
         over_budget_count: 0,
         warning_count: 0,
         account_count: 0,
       },
       adjustments_applied: [],
-      sources: {},
+      sources: { realization_mode: 'ANALYTIC_LEDGER' },
     };
   }
 
-  const [upstream, [adjRows]] = await Promise.all([
+  const targetDepts = isFinanceAllDepts
+    ? actorDept.departments
+    : [{ dept_code: actorDept.dept_code, name: actorDept.dept_name }];
+
+  const [upstream, ledgerRes, [adjRows]] = await Promise.all([
     loadUpstreamBudgetAndActual({ year: y, month: m, authHeader, forceRefresh }),
-    pool.query(
-      `SELECT * FROM budget_adjustments WHERE fiscal_year = ? AND dept_code = ? AND status = 'APPROVED' ORDER BY reviewed_at DESC, id DESC`,
-      [y, actorDept.dept_code],
-    ),
+    loadLedgerSummaryForYear({ year: y, authHeader, forceRefresh }),
+    isFinanceAllDepts
+      ? pool.query(
+          `SELECT * FROM budget_adjustments WHERE fiscal_year = ? AND status = 'APPROVED' ORDER BY reviewed_at DESC, id DESC`,
+          [y],
+        )
+      : pool.query(
+          `SELECT * FROM budget_adjustments WHERE fiscal_year = ? AND dept_code = ? AND status = 'APPROVED' ORDER BY reviewed_at DESC, id DESC`,
+          [y, actorDept.dept_code],
+        ),
   ]);
 
-  const impact = computeApprovedAdjustmentImpact(adjRows, {
-    deptCode: actorDept.dept_code,
-    year: y,
-    month: m,
-  });
-
-  const comparison = buildLkComparisonRows({
-    accounts: upstream.accounts,
-    actualByCoa: upstream.actualByCoa,
-    adjustmentImpact: impact,
-    month: m,
-    deptCode: actorDept.dept_code,
-  });
+  const ledgerByDept = ledgerRes.ok
+    ? aggregateLedgerByDepartment(ledgerRes.payload, { year: y, month: m })
+    : new Map();
 
   const q = String(search || '').trim().toLowerCase();
-  const filteredRows = q
-    ? comparison.rows.filter((r) =>
-        `${r.coa_code} ${r.coa_name} ${r.account_group}`.toLowerCase().includes(q),
-      )
-    : comparison.rows;
+  const departmentsData = [];
+
+  for (const dept of targetDepts) {
+    const deptImpact = computeApprovedAdjustmentImpact(adjRows, {
+      deptCode: dept.dept_code,
+      year: y,
+      month: m,
+    });
+    // Selalu gunakan Map Analytic Distribution (tidak pernah bagi rata P&L global)
+    const deptActualOverride = ledgerByDept.get(dept.dept_code) || new Map();
+
+    const deptLk = buildLkComparisonRows({
+      accounts: upstream.accounts,
+      actualByCoaOverride: deptActualOverride,
+      adjustmentImpact: deptImpact,
+      month: m,
+      deptCode: dept.dept_code,
+    });
+
+    const deptMatchedQuery =
+      !q || `${dept.dept_code} ${dept.name}`.toLowerCase().includes(q);
+    const visibleRows = deptMatchedQuery
+      ? deptLk.rows
+      : deptLk.rows.filter((r) =>
+          `${r.coa_code} ${r.coa_name} ${r.account_group}`.toLowerCase().includes(q),
+        );
+
+    if (q && !deptMatchedQuery && visibleRows.length === 0) continue;
+
+    const transferOutTotal = Number(
+      visibleRows.reduce((acc, r) => acc + Number(r.transfer_out || 0), 0).toFixed(2),
+    );
+    const deptEffective = deptLk.summary.cost_effective_projection;
+    const deptActual = deptLk.summary.cost_actual;
+    const deptUtil = deptLk.summary.cost_utilization_pct;
+
+    departmentsData.push({
+      dept_code: dept.dept_code,
+      dept_name: dept.name,
+      mapped: true,
+      account_count: visibleRows.length,
+      transaction_count: Number(deptLk.summary.transaction_count || 0),
+      base_projection: deptLk.summary.cost_base_projection,
+      topup_in: deptLk.summary.topup_total,
+      transfer_in: deptLk.summary.transfer_total,
+      transfer_out: transferOutTotal,
+      net_adjustment: deptLk.summary.cost_net_adjustment,
+      effective_projection: deptEffective,
+      actual_amount: deptActual,
+      variance_idr: deptLk.summary.cost_variance_idr,
+      utilization_pct: deptUtil,
+      over_budget_count: deptLk.summary.over_budget_count,
+      warning_count: deptLk.summary.warning_count,
+      status: resolveDeptCostStatus(deptEffective, deptActual, deptUtil),
+      rows: visibleRows.map((r) => ({
+        ...r,
+        dept_code: dept.dept_code,
+        dept_name: dept.name,
+      })),
+    });
+  }
+
+  // Jika Finance melihat semua departemen dan ada transaksi Odoo tanpa Analytic Account departemen
+  if (isFinanceAllDepts && ledgerByDept.has('__UNMAPPED__')) {
+    const unmappedMap = ledgerByDept.get('__UNMAPPED__');
+    if (unmappedMap && unmappedMap.size > 0) {
+      const unmappedLk = buildLkComparisonRows({
+        accounts: [],
+        actualByCoaOverride: unmappedMap,
+        adjustmentImpact: new Map(),
+        month: m,
+        deptCode: '__UNMAPPED__',
+      });
+      const deptMatchedQuery =
+        !q || 'tanpa departemen belum mapped analytic'.includes(q);
+      const visibleRows = deptMatchedQuery
+        ? unmappedLk.rows
+        : unmappedLk.rows.filter((r) =>
+            `${r.coa_code} ${r.coa_name} ${r.account_group}`.toLowerCase().includes(q),
+          );
+      if (!q || deptMatchedQuery || visibleRows.length > 0) {
+        departmentsData.push({
+          dept_code: '__UNMAPPED__',
+          dept_name: 'Tanpa Departemen (Belum Mapped Analytic)',
+          mapped: false,
+          account_count: visibleRows.length,
+          transaction_count: Number(unmappedLk.summary.transaction_count || 0),
+          base_projection: 0,
+          topup_in: 0,
+          transfer_in: 0,
+          transfer_out: 0,
+          net_adjustment: 0,
+          effective_projection: 0,
+          actual_amount: unmappedLk.summary.cost_actual,
+          variance_idr: unmappedLk.summary.cost_variance_idr,
+          utilization_pct: unmappedLk.summary.cost_utilization_pct,
+          over_budget_count: unmappedLk.summary.over_budget_count,
+          warning_count: unmappedLk.summary.warning_count,
+          status: resolveDeptCostStatus(0, unmappedLk.summary.cost_actual, unmappedLk.summary.cost_utilization_pct),
+          rows: visibleRows.map((r) => ({
+            ...r,
+            dept_code: '__UNMAPPED__',
+            dept_name: 'Tanpa Departemen (Belum Mapped Analytic)',
+          })),
+        });
+      }
+    }
+  }
+
+  // Sort: departemen bermapping urut realisasi/budget terbesar dulu, unmapped paling bawah
+  departmentsData.sort((a, b) => {
+    if (a.mapped !== b.mapped) return a.mapped ? -1 : 1;
+    return (
+      b.actual_amount - a.actual_amount ||
+      b.effective_projection - a.effective_projection ||
+      a.dept_name.localeCompare(b.dept_name)
+    );
+  });
+
+  const combinedRows = departmentsData.flatMap((d) => d.rows);
+  const summaryTotals = departmentsData.reduce(
+    (acc, d) => {
+      acc.cost_base_projection += Number(d.base_projection || 0);
+      acc.cost_net_adjustment += Number(d.net_adjustment || 0);
+      acc.cost_effective_projection += Number(d.effective_projection || 0);
+      acc.cost_actual += Number(d.actual_amount || 0);
+      acc.topup_total += Number(d.topup_in || 0);
+      acc.transfer_total += Number(d.transfer_in || 0);
+      acc.transaction_count += Number(d.transaction_count || 0);
+      acc.over_budget_count += Number(d.over_budget_count || 0);
+      acc.warning_count += Number(d.warning_count || 0);
+      acc.account_count += Number(d.account_count || 0);
+      return acc;
+    },
+    {
+      revenue_projection: 0,
+      revenue_actual: 0,
+      cost_base_projection: 0,
+      cost_net_adjustment: 0,
+      cost_effective_projection: 0,
+      cost_actual: 0,
+      topup_total: 0,
+      transfer_total: 0,
+      transaction_count: 0,
+      over_budget_count: 0,
+      warning_count: 0,
+      account_count: 0,
+    },
+  );
+  const totalVariance = Number(
+    (summaryTotals.cost_effective_projection - summaryTotals.cost_actual).toFixed(2),
+  );
+  const totalUtilization =
+    summaryTotals.cost_effective_projection > 0
+      ? Number(((summaryTotals.cost_actual / summaryTotals.cost_effective_projection) * 100).toFixed(1))
+      : summaryTotals.cost_actual > 0
+        ? 100
+        : 0;
 
   return {
     scope_mode: 'DEPARTMENT',
     year: y,
     month: m,
     range: upstream.range,
-    dept_code: actorDept.dept_code,
-    dept_name: actorDept.dept_name,
+    dept_code: isFinanceAllDepts ? 'ALL' : actorDept.dept_code,
+    dept_name: isFinanceAllDepts ? 'Semua Departemen' : actorDept.dept_name,
+    dept_filter: isFinanceAllDepts ? 'ALL' : actorDept.dept_code,
     is_finance: actorDept.is_finance,
     departments: actorDept.departments,
-    rows: filteredRows,
-    summary: comparison.summary,
+    departments_data: departmentsData,
+    rows: combinedRows,
+    summary: {
+      ...summaryTotals,
+      cost_variance_idr: totalVariance,
+      cost_utilization_pct: totalUtilization,
+      department_count: departmentsData.length,
+    },
     adjustments_applied: adjRows.map((a) => ({
       id: Number(a.id),
       request_no: a.request_no,
       adjustment_type: a.adjustment_type,
       period: a.period,
+      dept_code: a.dept_code,
       source_coa_code: a.source_coa_code,
       target_coa_code: a.target_coa_code,
       amount_idr: Number(a.amount_idr),
       reviewed_at: a.reviewed_at,
     })),
-    sources: upstream.sources,
+    sources: {
+      ...upstream.sources,
+      ledger_analytic_ok: ledgerRes.ok,
+      ledger_row_count: ledgerRes.rowCount,
+      realization_mode: 'ANALYTIC_LEDGER',
+    },
   };
 }
 

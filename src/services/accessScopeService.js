@@ -14,13 +14,21 @@ const ADMIN_ROLE_ALLOWLIST = new Set([
 const DEPT_ALIAS_MAP = {
   FAT: 'F&A',
   FA: 'F&A',
+  'FINANCE ACCOUNTING': 'F&A',
+  'FINANCE AND ACCOUNTING': 'F&A',
+  'FINANCE AND ACCOUNTING DEPT': 'F&A',
+  'FINANCE ACCOUNTING DEPT': 'F&A',
   'FINANCE ACCOUNTING TAX': 'F&A',
   'FINANCE ACCOUNTING AND TAX': 'F&A',
+  'FINANCE ACCOUNTING TAX DEPT': 'F&A',
+  'FINANCE ACCOUNTING AND TAX DEPT': 'F&A',
   HC: 'HX',
   HRD: 'HX',
   'HUMAN CAPITAL': 'HX',
+  'HUMAN CAPITAL DEPT': 'HX',
   'HUMAN CAPITAL HRD': 'HX',
   'HUMAN EXPERIENCE': 'HX',
+  'HUMAN EXPERIENCE DEPT': 'HX',
   QLT: 'QR&D',
   RND: 'QR&D',
   QA: 'QR&D',
@@ -30,16 +38,33 @@ const DEPT_ALIAS_MAP = {
   'RESEARCH AND DEVELOPMENT': 'QR&D',
   'QUALITY RESEARCH DEVELOPMENT': 'QR&D',
   'QUALITY RESEARCH AND DEVELOPMENT': 'QR&D',
+  'QUALITY RESEARCH AND DEVELOPMENT DEPT': 'QR&D',
+  'QUALITY RESEARCH DEVELOPMENT DEPT': 'QR&D',
   SCM: 'SC',
   'SUPPLY CHAIN MANAGEMENT': 'SC',
+  'SUPPLY CHAIN MANAGEMENT DEPT': 'SC',
   'SUPPLY CHAIN': 'SC',
+  'SUPPLY CHAIN DEPT': 'SC',
   'GENERAL AFFAIR': 'GA',
+  'GENERAL AFFAIR DEPT': 'GA',
   ENGINEERING: 'ENG',
+  'ENGINEERING DEPT': 'ENG',
   PROCUREMENT: 'PROC',
+  'PROCUREMENT DEPT': 'PROC',
+  'PURCHASE AND SALES': 'PROC',
+  'PURCHASE AND SALES DEPT': 'PROC',
+  'PURCHASING': 'PROC',
+  'PURCHASING DEPT': 'PROC',
   PRODUKSI: 'PROD',
   PRODUCTION: 'PROD',
+  'PRODUCTION DEPT': 'PROD',
+  'PRODUKSI DEPT': 'PROD',
   'MANAGEMENT REPRESENTATIVE': 'MR',
+  'MANAGEMENT REPRESENTATIVE DEPT': 'MR',
   'BOARD OF DIRECTORS': 'BOD',
+  'BOARD OF DIRECTORS DEPT': 'BOD',
+  DIREKSI: 'BOD',
+  'SECRETARY AND HUMAS': 'BOD',
 };
 
 const deptScopeCache = new Map();
@@ -57,13 +82,19 @@ function normalizeDeptKey(value) {
 export function normalizeDepartmentCodeAlias(rawCode, rawName = '') {
   const codeUpper = String(rawCode ?? '').trim().toUpperCase();
   if (codeUpper) {
-    return DEPT_ALIAS_MAP[codeUpper] || codeUpper;
+    if (DEPT_ALIAS_MAP[codeUpper]) return DEPT_ALIAS_MAP[codeUpper];
+    const normCode = normalizeDeptKey(codeUpper);
+    if (normCode && DEPT_ALIAS_MAP[normCode]) return DEPT_ALIAS_MAP[normCode];
+    // Keep short code tokens like F&A, QR&D, GA, ENG, etc.
+    if (codeUpper.length <= 8 && !codeUpper.includes(' ')) {
+      return codeUpper;
+    }
   }
-  const normName = normalizeDeptKey(rawName);
+  const normName = normalizeDeptKey(rawName || rawCode);
   if (normName && DEPT_ALIAS_MAP[normName]) {
     return DEPT_ALIAS_MAP[normName];
   }
-  return null;
+  return codeUpper || null;
 }
 
 async function resolveDepartmentFromUpstream(req, username, groupId) {

@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  aggregateLedgerByDepartment,
   buildLkComparisonRows,
   computeApprovedAdjustmentImpact,
+  extractLedgerDepartmentCode,
+  extractLedgerRowYearMonth,
   generateRequestNo,
   nextMonthPeriod,
   resolveAccountAllocations,
@@ -154,4 +157,118 @@ test('nextMonthPeriod and generateRequestNo format cleanly across year boundary'
   assert.equal(nextMonthPeriod(new Date(Date.UTC(2026, 11, 8))), '2027-01');
   assert.equal(generateRequestNo('TU', '2026-12', 7), 'TU-202612-0007');
   assert.equal(generateRequestNo('NR', '2027-01', 12), 'NR-202701-0012');
+});
+
+test('extractLedgerDepartmentCode and extractLedgerRowYearMonth normalize Odoo Analytic rows accurately', () => {
+  assert.equal(
+    extractLedgerDepartmentCode({
+      department_name: 'Finance & Accounting Dept / Biaya Kirim Dokumen',
+      account_name: 'Biaya Kirim Dokumen',
+    }),
+    'F&A',
+  );
+  assert.equal(
+    extractLedgerDepartmentCode({
+      department_name: 'Engineering Dept / Biaya Listrik Produksi',
+      account_name: 'Biaya Listrik Produksi',
+    }),
+    'ENG',
+  );
+  assert.equal(
+    extractLedgerDepartmentCode({
+      department_name: 'Purchase & Sales Dept',
+      account_name: 'Biaya Kirim Dokumen',
+    }),
+    'PROC',
+  );
+  assert.equal(
+    extractLedgerDepartmentCode({ department_name: 'Tanpa Departemen' }),
+    '__UNMAPPED__',
+  );
+
+  // Explicit date
+  assert.deepEqual(extractLedgerRowYearMonth({ date: '2026-02-17' }), { year: 2026, month: 2 });
+  // Fallback from BILL/YYYY/MM/... when date is missing
+  assert.deepEqual(extractLedgerRowYearMonth({ date: '', bill_number: 'BILL/2026/02/0075' }), {
+    year: 2026,
+    month: 2,
+  });
+});
+
+test('aggregateLedgerByDepartment and buildLkComparisonRows use real Analytic Distribution without pro-rata splitting', () => {
+  // Scenario: 63110017 Biaya Kirim Dokumen owned by 10 depts; Feb bills Rp 46.000 belong ONLY to GA (not F&A!)
+  const ledgerPayload = {
+    success: true,
+    data: {
+      rows: [
+        {
+          department_name: 'General Affair Dept / Biaya Kirim Dokumen',
+          account_code: '63110017',
+          account_name: 'Biaya Kirim Dokumen',
+          date: '2026-02-17',
+          bill_number: 'BILL/2026/02/0075',
+          subtotal: 18000,
+        },
+        {
+          department_name: 'General Affair Dept / Biaya Kirim Dokumen',
+          account_code: '63110017',
+          account_name: 'Biaya Kirim Dokumen',
+          date: '',
+          bill_number: 'BILL/2026/02/0124',
+          subtotal: 28000,
+        },
+        {
+          // January bill should be excluded when filtering month=2
+          department_name: 'Finance & Accounting Dept / Biaya Kirim Dokumen',
+          account_code: '63110017',
+          account_name: 'Biaya Kirim Dokumen',
+          date: '2026-01-20',
+          bill_number: 'BILL/2026/01/0010',
+          subtotal: 28000,
+        },
+      ],
+    },
+  };
+
+  const accounts = [
+    {
+      coa_code: '63110017',
+      coa_name: 'Biaya Kirim Dokumen',
+      account_group: 'Operating Expenses',
+      monthly_projection: Array.from({ length: 12 }, () => 1000000),
+      allocations: resolveAccountAllocations(null, {
+        owner_depts_json: JSON.stringify(['MR', 'GA', 'HX', 'F&A', 'QR&D', 'PROD', 'ENG', 'PROC', 'SC', 'BOD']),
+      }),
+    },
+  ];
+
+  const byDeptFeb = aggregateLedgerByDepartment(ledgerPayload, { year: 2026, month: 2 });
+
+  // F&A has ZERO actual bills in Feb -> must show Rp 0 (NOT Rp 4.600 pro-rata!)
+  const faLk = buildLkComparisonRows({
+    accounts,
+    actualByCoaOverride: byDeptFeb.get('F&A') || new Map(),
+    adjustmentImpact: new Map(),
+    month: 2,
+    deptCode: 'F&A',
+  });
+  const faDoc = faLk.rows.find((r) => r.coa_code === '63110017');
+  assert.equal(faDoc.actual_amount, 0);
+  assert.equal(faDoc.transaction_count, 0);
+  assert.equal(faDoc.transactions.length, 0);
+
+  // GA actually paid the Rp 46.000 bills in Feb -> gets full Rp 46.000 and 2 transaction lines
+  const gaLk = buildLkComparisonRows({
+    accounts,
+    actualByCoaOverride: byDeptFeb.get('GA') || new Map(),
+    adjustmentImpact: new Map(),
+    month: 2,
+    deptCode: 'GA',
+  });
+  const gaDoc = gaLk.rows.find((r) => r.coa_code === '63110017');
+  assert.equal(gaDoc.actual_amount, 46000);
+  assert.equal(gaDoc.transaction_count, 2);
+  assert.equal(gaDoc.transactions.length, 2);
+  const billNumbers = gaDoc.transactions.map((t) => t.bill_number).sort();
+  assert.deepEqual(billNumbers, ['BILL/2026/02/0075', 'BILL/2026/02/0124']);
 });
