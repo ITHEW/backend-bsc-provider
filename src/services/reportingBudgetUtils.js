@@ -161,11 +161,19 @@ export function sumProjectionForMonth(monthlyArr, month = 0) {
 /**
  * Menentukan daftar kepemilikan departemen & porsi (%) untuk satu akun CoA.
  * Prioritas:
- * 1. Alokasi resmi dari /finance-budget/pnl/costs (allocations[])
- * 2. Fallback owner_depts_json dari tabel coa_master lokal (dibagi rata)
+ * 1. Alokasi resmi dari /finance-budget/pnl/costs (department_allocations[] / allocations[])
+ * 2. Fallback owner_depts_json dari tabel coa_master lokal (hanya jika allowMasterFallback = true)
  */
-export function resolveAccountAllocations(account, coaMasterRow = null) {
-  const rawAllocs = Array.isArray(account?.allocations) ? account.allocations : [];
+export function resolveAccountAllocations(
+  account,
+  coaMasterRow = null,
+  { allowMasterFallback = true } = {},
+) {
+  const rawAllocs = Array.isArray(account?.department_allocations)
+    ? account.department_allocations
+    : Array.isArray(account?.allocations)
+      ? account.allocations
+      : [];
   if (rawAllocs.length > 0) {
     const mapped = [];
     for (const a of rawAllocs) {
@@ -176,14 +184,28 @@ export function resolveAccountAllocations(account, coaMasterRow = null) {
       if (!code) continue;
       const pct = Number(a.allocation_percent ?? a.percent ?? 0);
       if (pct <= 0) continue;
+      const monthlyValues =
+        Array.isArray(a.monthly_values) && a.monthly_values.length === 12
+          ? a.monthly_values.map((v) => Math.round(Number(v) || 0))
+          : null;
+      const annualAmount =
+        a.annual_amount !== undefined && a.annual_amount !== null && Number.isFinite(Number(a.annual_amount))
+          ? Math.round(Number(a.annual_amount))
+          : null;
       mapped.push({
         dept_code: code,
         dept_name: String(a.department_name || a.name || code),
         allocation_percent: pct,
+        monthly_values: monthlyValues,
+        annual_amount: annualAmount,
         source: 'PNL_ALLOCATION',
       });
     }
     if (mapped.length > 0) return mapped;
+  }
+
+  if (!allowMasterFallback) {
+    return [];
   }
 
   const owners = normalizeOwnerDeptList(coaMasterRow?.owner_depts_json);
@@ -193,6 +215,8 @@ export function resolveAccountAllocations(account, coaMasterRow = null) {
       dept_code: code,
       dept_name: code,
       allocation_percent: pct,
+      monthly_values: null,
+      annual_amount: null,
       source: 'COA_MASTER',
     }));
   }
@@ -272,12 +296,14 @@ export function classifyAccountType(coaCode = '', sectionOrCategory = '') {
 }
 
 /**
- * Mengekstrak tahun & bulan dari baris /accounting/ledger-summary.
- * Prioritas: field date/invoice_date/accounting_date, lalu fallback pola BILL/YYYY/MM/... pada nomor dokumen.
+ * Mengekstrak tahun & bulan dari baris /accounting/ledger-summary berdasarkan ACCOUNTING DATE (account.move.date).
+ * Prioritas: accountingDateOverride -> row.accounting_date -> row.date (Odoo Accounting Date).
+ * TIDAK menggunakan invoice_date / bill_date (Bill Date).
+ * Fallback terakhir: pola BILL/YYYY/MM/... jika tidak ada tanggal akuntansi sama sekali.
  */
-export function extractLedgerRowYearMonth(row) {
+export function extractLedgerRowYearMonth(row, accountingDateOverride = '') {
   if (!row || typeof row !== 'object') return null;
-  const dateCandidates = [row.date, row.invoice_date, row.accounting_date];
+  const dateCandidates = [accountingDateOverride, row.accounting_date, row.date];
   for (const raw of dateCandidates) {
     const str = String(raw || '').trim();
     const match = str.match(/^(\d{4})-(\d{2})/);
@@ -341,9 +367,13 @@ export function extractLedgerDepartmentCode(row) {
 
 /**
  * Mengelompokkan baris realisasi Odoo (/accounting/ledger-summary) secara riil per departemen -> per CoA
- * beserta histori transaksi (BILL / Reference) tanpa pembagian rata-rata (pro-rata).
+ * beserta histori transaksi (BILL / Reference) berdasarkan Accounting Date (account.move.date),
+ * tanpa pembagian rata-rata (pro-rata) dan dibulatkan ke Rupiah bulat.
  */
-export function aggregateLedgerByDepartment(ledgerPayload, { year = 0, month = 0 } = {}) {
+export function aggregateLedgerByDepartment(
+  ledgerPayload,
+  { year = 0, month = 0, accountingDateByBillId = null, accountingDateByBillNumber = null } = {},
+) {
   let rawRows = [];
   if (Array.isArray(ledgerPayload?.data?.rows)) rawRows = ledgerPayload.data.rows;
   else if (Array.isArray(ledgerPayload?.data)) rawRows = ledgerPayload.data;
@@ -356,7 +386,18 @@ export function aggregateLedgerByDepartment(ledgerPayload, { year = 0, month = 0
 
   for (const row of rawRows) {
     if (!row || typeof row !== 'object') continue;
-    const ym = extractLedgerRowYearMonth(row);
+    const billId = Number(row.bill_id || row.move_id || 0) || null;
+    const billNumber = String(row.bill_number || row.move_name || row.name || '-').trim() || '-';
+
+    // Gunakan Accounting Date (account.move.date), BUKAN invoice_date / bill_date
+    const enrichedDate =
+      (billId && accountingDateByBillId instanceof Map ? accountingDateByBillId.get(billId) : '') ||
+      (billNumber !== '-' && accountingDateByBillNumber instanceof Map
+        ? accountingDateByBillNumber.get(billNumber)
+        : '') ||
+      '';
+    const rawAccountingDate = String(row.accounting_date || row.date || enrichedDate || '').trim();
+    const ym = extractLedgerRowYearMonth(row, rawAccountingDate);
     if (targetYear && ym && ym.year !== targetYear) continue;
     if (targetMonth >= 1 && targetMonth <= 12) {
       if (!ym || ym.month !== targetMonth) continue;
@@ -370,8 +411,6 @@ export function aggregateLedgerByDepartment(ledgerPayload, { year = 0, month = 0
     if (!Number.isFinite(amount)) continue;
 
     const coaName = String(row.account_name || row.account || coaCode).trim();
-    const rawDate = String(row.date || row.invoice_date || row.accounting_date || '').trim();
-    const billNumber = String(row.bill_number || row.move_name || row.name || '-').trim() || '-';
     const description = String(
       row.description || row.line_name || row.label || row.name || billNumber || '-',
     ).trim();
@@ -390,14 +429,16 @@ export function aggregateLedgerByDepartment(ledgerPayload, { year = 0, month = 0
       });
     }
     const entry = coaMap.get(coaCode);
-    entry.total_amount = Number((entry.total_amount + amount).toFixed(2));
+    const roundedAmount = Math.round(amount);
+    entry.total_amount = Math.round(entry.total_amount + roundedAmount);
     entry.transaction_count += 1;
     entry.lines.push({
-      date: rawDate || (ym ? `${ym.year}-${String(ym.month).padStart(2, '0')}` : '-'),
-      bill_id: Number(row.bill_id || row.move_id || 0) || null,
+      date: rawAccountingDate || (ym ? `${ym.year}-${String(ym.month).padStart(2, '0')}` : '-'),
+      accounting_date: rawAccountingDate || null,
+      bill_id: billId,
       bill_number: billNumber,
       description: description || billNumber,
-      amount: Number(amount.toFixed(2)),
+      amount: roundedAmount,
     });
   }
 
@@ -417,6 +458,7 @@ export function aggregateLedgerByDepartment(ledgerPayload, { year = 0, month = 0
  * Menghitung baris Perbandingan LK Proyeksi vs Actual dengan penyesuaian Top Up & Alih Budget.
  * Jika actualByCoaOverride (Map dari Analytic Distribution Odoo) diberikan, realisasi diambil
  * murni dari transaksi departemen tersebut (tanpa dibagi rata / pro-rata).
+ * Seluruh nilai Rupiah dibulatkan ke bilangan bulat (0 desimal).
  */
 export function buildLkComparisonRows({
   accounts = [],
@@ -438,45 +480,51 @@ export function buildLkComparisonRows({
     const allocs = Array.isArray(acc.allocations) ? acc.allocations : [];
     let shareRatio = 1;
     let ownerDepts = allocs.map((a) => a.dept_code);
+    let matchedAlloc = null;
 
     const overrideEntry = useAnalyticOverride ? actualByCoaOverride.get(coaCode) || null : null;
     const adj = adjustmentImpact.get(coaCode) || { topup_in: 0, transfer_in: 0, transfer_out: 0, count: 0 };
     const hasAdjustment = Boolean(adj.topup_in || adj.transfer_in || adj.transfer_out);
 
     if (normalizedDept) {
-      const hit = allocs.find((a) => a.dept_code === normalizedDept);
-      if (!hit && !overrideEntry && !hasAdjustment) continue;
-      shareRatio = hit ? Math.max(0, Math.min(1, Number(hit.allocation_percent || 100) / 100)) : 0;
+      matchedAlloc = allocs.find((a) => a.dept_code === normalizedDept) || null;
+      if (!matchedAlloc && !overrideEntry && !hasAdjustment) continue;
+      shareRatio = matchedAlloc
+        ? Math.max(0, Math.min(1, Number(matchedAlloc.allocation_percent || 100) / 100))
+        : 0;
     }
 
     seenCoaCodes.add(coaCode);
 
     const baseFull = sumProjectionForMonth(acc.monthly_projection, month);
-    const baseProjection = Number((baseFull * shareRatio).toFixed(2));
+    const baseProjection =
+      matchedAlloc && Array.isArray(matchedAlloc.monthly_values) && matchedAlloc.monthly_values.length === 12
+        ? Math.round(sumProjectionForMonth(matchedAlloc.monthly_values, month))
+        : Math.round(baseFull * shareRatio);
 
-    const topupIn = Number(adj.topup_in || 0);
-    const transferIn = Number(adj.transfer_in || 0);
-    const transferOut = Number(adj.transfer_out || 0);
-    const netAdjustment = Number((topupIn + transferIn - transferOut).toFixed(2));
-    const effectiveProjection = Number((baseProjection + netAdjustment).toFixed(2));
+    const topupIn = Math.round(Number(adj.topup_in || 0));
+    const transferIn = Math.round(Number(adj.transfer_in || 0));
+    const transferOut = Math.round(Number(adj.transfer_out || 0));
+    const netAdjustment = Math.round(topupIn + transferIn - transferOut);
+    const effectiveProjection = Math.round(baseProjection + netAdjustment);
 
     let actualAmount = 0;
     let transactionCount = 0;
     let transactions = [];
     if (useAnalyticOverride) {
-      actualAmount = Number((overrideEntry?.total_amount || 0).toFixed(2));
+      actualAmount = Math.round(Number(overrideEntry?.total_amount || 0));
       transactionCount = Number(overrideEntry?.transaction_count || 0);
       transactions = Array.isArray(overrideEntry?.lines) ? overrideEntry.lines : [];
     } else {
       const actualFull = Number(actualByCoa.get(coaCode) ?? 0);
-      actualAmount = Number((actualFull * shareRatio).toFixed(2));
+      actualAmount = Math.round(actualFull * shareRatio);
     }
 
     const { is_cost, account_type } = classifyAccountType(coaCode, acc.account_group || acc.section);
     // For costs: positive variance = under budget (hemat / favorable). For revenue: positive variance = above target (favorable).
     const varianceIdr = is_cost
-      ? Number((effectiveProjection - actualAmount).toFixed(2))
-      : Number((actualAmount - effectiveProjection).toFixed(2));
+      ? Math.round(effectiveProjection - actualAmount)
+      : Math.round(actualAmount - effectiveProjection);
     const utilizationPct =
       effectiveProjection > 0
         ? Number(((actualAmount / effectiveProjection) * 100).toFixed(1))
@@ -504,6 +552,7 @@ export function buildLkComparisonRows({
       is_cost,
       owner_depts: ownerDepts,
       allocation_percent: Number((shareRatio * 100).toFixed(1)),
+      has_budget_allocation: Boolean(matchedAlloc && (baseProjection > 0 || matchedAlloc.allocation_percent > 0)),
       base_projection: baseProjection,
       topup_in: topupIn,
       transfer_in: transferIn,
@@ -524,16 +573,16 @@ export function buildLkComparisonRows({
     for (const [coaCode, overrideEntry] of actualByCoaOverride.entries()) {
       if (seenCoaCodes.has(coaCode)) continue;
       const adj = adjustmentImpact.get(coaCode) || { topup_in: 0, transfer_in: 0, transfer_out: 0, count: 0 };
-      const topupIn = Number(adj.topup_in || 0);
-      const transferIn = Number(adj.transfer_in || 0);
-      const transferOut = Number(adj.transfer_out || 0);
-      const netAdjustment = Number((topupIn + transferIn - transferOut).toFixed(2));
-      const effectiveProjection = Number(netAdjustment.toFixed(2));
-      const actualAmount = Number((overrideEntry?.total_amount || 0).toFixed(2));
+      const topupIn = Math.round(Number(adj.topup_in || 0));
+      const transferIn = Math.round(Number(adj.transfer_in || 0));
+      const transferOut = Math.round(Number(adj.transfer_out || 0));
+      const netAdjustment = Math.round(topupIn + transferIn - transferOut);
+      const effectiveProjection = netAdjustment;
+      const actualAmount = Math.round(Number(overrideEntry?.total_amount || 0));
       const { is_cost, account_type } = classifyAccountType(coaCode, '');
       const varianceIdr = is_cost
-        ? Number((effectiveProjection - actualAmount).toFixed(2))
-        : Number((actualAmount - effectiveProjection).toFixed(2));
+        ? Math.round(effectiveProjection - actualAmount)
+        : Math.round(actualAmount - effectiveProjection);
       const utilizationPct =
         effectiveProjection > 0
           ? Number(((actualAmount / effectiveProjection) * 100).toFixed(1))
@@ -558,6 +607,7 @@ export function buildLkComparisonRows({
         is_cost,
         owner_depts: normalizedDept ? [normalizedDept] : [],
         allocation_percent: 0,
+        has_budget_allocation: false,
         base_projection: 0,
         topup_in: topupIn,
         transfer_in: transferIn,
@@ -579,16 +629,16 @@ export function buildLkComparisonRows({
   const totals = rows.reduce(
     (acc, r) => {
       if (r.is_cost) {
-        acc.cost_base_projection += r.base_projection;
-        acc.cost_net_adjustment += r.net_adjustment;
-        acc.cost_effective_projection += r.effective_projection;
-        acc.cost_actual += r.actual_amount;
+        acc.cost_base_projection = Math.round(acc.cost_base_projection + r.base_projection);
+        acc.cost_net_adjustment = Math.round(acc.cost_net_adjustment + r.net_adjustment);
+        acc.cost_effective_projection = Math.round(acc.cost_effective_projection + r.effective_projection);
+        acc.cost_actual = Math.round(acc.cost_actual + r.actual_amount);
       } else {
-        acc.revenue_projection += r.effective_projection;
-        acc.revenue_actual += r.actual_amount;
+        acc.revenue_projection = Math.round(acc.revenue_projection + r.effective_projection);
+        acc.revenue_actual = Math.round(acc.revenue_actual + r.actual_amount);
       }
-      acc.topup_total += r.topup_in;
-      acc.transfer_total += r.transfer_in;
+      acc.topup_total = Math.round(acc.topup_total + r.topup_in);
+      acc.transfer_total = Math.round(acc.transfer_total + r.transfer_in);
       acc.transaction_count += Number(r.transaction_count || 0);
       if (r.status === 'OVER_BUDGET') acc.over_budget_count += 1;
       if (r.status === 'WARNING') acc.warning_count += 1;
@@ -609,15 +659,15 @@ export function buildLkComparisonRows({
     },
   );
 
-  const costVarianceIdr = Number((totals.cost_effective_projection - totals.cost_actual).toFixed(2));
+  const costVarianceIdr = Math.round(totals.cost_effective_projection - totals.cost_actual);
   const costUtilizationPct =
     totals.cost_effective_projection > 0
       ? Number(((totals.cost_actual / totals.cost_effective_projection) * 100).toFixed(1))
       : totals.cost_actual > 0
         ? 100
         : 0;
-  const netProfitProjection = Number((totals.revenue_projection - totals.cost_effective_projection).toFixed(2));
-  const netProfitActual = Number((totals.revenue_actual - totals.cost_actual).toFixed(2));
+  const netProfitProjection = Math.round(totals.revenue_projection - totals.cost_effective_projection);
+  const netProfitActual = Math.round(totals.revenue_actual - totals.cost_actual);
 
   return {
     rows,
@@ -627,7 +677,7 @@ export function buildLkComparisonRows({
       cost_utilization_pct: costUtilizationPct,
       net_profit_projection: netProfitProjection,
       net_profit_actual: netProfitActual,
-      net_profit_variance: Number((netProfitActual - netProfitProjection).toFixed(2)),
+      net_profit_variance: Math.round(netProfitActual - netProfitProjection),
       account_count: rows.length,
     },
   };

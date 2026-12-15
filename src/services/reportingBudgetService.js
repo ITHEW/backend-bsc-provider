@@ -27,6 +27,7 @@ import {
 
 const upstreamCache = new Map();
 const ledgerSummaryCache = new Map();
+const billAccountingDatesCache = new Map();
 const UPSTREAM_TTL_MS = 60 * 1000;
 
 async function fetchJsonSafe(url, headers = {}, timeoutMs = 10000) {
@@ -156,12 +157,13 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
       coa_name: acc.account_name || acc.coa_name || master?.coa_name || code,
       account_group: acc.section || acc.category || master?.account_group || 'Pendapatan',
       monthly_projection: extractAccountMonthlyProjection(acc),
-      allocations: resolveAccountAllocations(acc, master),
+      allocations: resolveAccountAllocations(acc, master, { allowMasterFallback: true }),
+      explicit_allocations: resolveAccountAllocations(acc, null, { allowMasterFallback: false }),
       source: 'PNL_SALES',
     });
   }
 
-  // 2. Merge from upstream PnL Cost Budget (includes department allocations!)
+  // 2. Merge from upstream PnL Cost Budget (includes department_allocations!)
   const costAccounts = Array.isArray(costsRes.json?.data?.accounts)
     ? costsRes.json.data.accounts
     : [];
@@ -174,7 +176,8 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
       coa_name: acc.account_name || acc.coa_name || master?.coa_name || code,
       account_group: acc.section || acc.category || master?.account_group || 'Beban Operasional',
       monthly_projection: extractAccountMonthlyProjection(acc),
-      allocations: resolveAccountAllocations(acc, master),
+      allocations: resolveAccountAllocations(acc, master, { allowMasterFallback: true }),
+      explicit_allocations: resolveAccountAllocations(acc, null, { allowMasterFallback: false }),
       source: 'PNL_COSTS',
     });
   }
@@ -197,13 +200,14 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
         coa_name: oa?.name || master?.coa_name || code,
         account_group: master?.account_group || oa?.category || 'Operasional',
         monthly_projection: new Array(12).fill(0),
-        allocations: resolveAccountAllocations(null, master),
+        allocations: resolveAccountAllocations(null, master, { allowMasterFallback: true }),
+        explicit_allocations: [],
         source: 'ODOO_ONLY',
       });
     }
   }
 
-  // 4. Ensure all active local coa_master PNL accounts exist so departments always have selectable CoAs
+  // 4. Ensure all active local coa_master PNL accounts exist for Finance Full LK
   for (const master of coaMasterRows) {
     const code = String(master.coa_code || '').trim();
     if (!code || mergedAccountsMap.has(code)) continue;
@@ -212,7 +216,8 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
       coa_name: master.coa_name || code,
       account_group: master.account_group || 'Operasional',
       monthly_projection: new Array(12).fill(0),
-      allocations: resolveAccountAllocations(null, master),
+      allocations: resolveAccountAllocations(null, master, { allowMasterFallback: true }),
+      explicit_allocations: [],
       source: 'COA_MASTER',
     });
   }
@@ -238,9 +243,58 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
 }
 
 /**
+ * Mengambil peta Accounting Date (account.move.date) per bill_id & bill_number dari /accounting/ledger.
+ * Dipakai bila baris /accounting/ledger-summary tidak membawa field date / accounting_date.
+ */
+async function loadBillAccountingDatesMap({ year, headers = {}, timeoutMs = 12000, forceRefresh = false }) {
+  const y = Number(year) || new Date().getFullYear();
+  const cacheKey = `bill-dates:${y}`;
+  if (!forceRefresh) {
+    const cached = billAccountingDatesCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+  }
+
+  const baseRoot = String(process.env.HEW_API_BASE_URL || 'https://herbaemas.com').replace(/\/+$/, '');
+  const byId = new Map();
+  const byNumber = new Map();
+  const maxPages = 10;
+  const pageSize = 200;
+
+  for (let page = 1; page <= maxPages; page += 1) {
+    const res = await fetchJsonSafe(
+      `${baseRoot}/accounting/ledger?year=${y}&posted_only=false&page=${page}&page_size=${pageSize}`,
+      headers,
+      timeoutMs,
+    );
+    if (!res.ok || res.json?.success === false) break;
+    const container = res.json?.data?.pagination ? res.json.data : res.json;
+    const rows = Array.isArray(container?.data) ? container.data : [];
+    for (const b of rows) {
+      const accDate = String(b?.accounting_date || b?.date || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}/.test(accDate)) continue;
+      const cleanDate = accDate.slice(0, 10);
+      const id = Number(b?.id || b?.bill_id || 0);
+      if (id > 0) byId.set(id, cleanDate);
+      const num = String(b?.bill_number || b?.name || '').trim();
+      if (num) byNumber.set(num, cleanDate);
+    }
+    const hasNext = Boolean(container?.pagination?.has_next);
+    if (!hasNext || rows.length === 0) break;
+  }
+
+  const data = { byId, byNumber, count: byId.size };
+  if (byId.size > 0 || byNumber.size > 0) {
+    billAccountingDatesCache.set(cacheKey, { data, expiresAt: Date.now() + UPSTREAM_TTL_MS });
+  }
+  return data;
+}
+
+/**
  * Menarik realisasi per departemen (Analytic Distribution Odoo) dari /accounting/ledger-summary?year=YYYY.
  * Digunakan oleh LK-Departemen agar realisasi murni dari transaksi departemen (bukan bagi rata P&L global)
- * serta mendukung drill-down histori transaksi (BILL / Reference) per CoA.
+ * serta mendukung drill-down histori transaksi (BILL / Reference) dengan Accounting Date (account.move.date).
  */
 async function loadLedgerSummaryForYear({ year, authHeader = '', forceRefresh = false }) {
   const y = Number(year) || new Date().getFullYear();
@@ -282,11 +336,33 @@ async function loadLedgerSummaryForYear({ year, authHeader = '', forceRefresh = 
           ? res.json
           : [];
 
+  const needsDateEnrichment = rawRows.some(
+    (r) => r && !String(r.accounting_date || '').trim() && !String(r.date || '').trim(),
+  );
+
+  let accountingDateByBillId = null;
+  let accountingDateByBillNumber = null;
+  let accountingDateEnrichedCount = 0;
+  if (res.ok && rawRows.length > 0 && needsDateEnrichment) {
+    const dateMap = await loadBillAccountingDatesMap({
+      year: y,
+      headers,
+      timeoutMs,
+      forceRefresh,
+    });
+    accountingDateByBillId = dateMap.byId;
+    accountingDateByBillNumber = dateMap.byNumber;
+    accountingDateEnrichedCount = dateMap.count;
+  }
+
   const result = {
     ok: Boolean(res.ok && res.json?.success !== false),
     status: res.status,
     payload: res.json,
     rowCount: rawRows.length,
+    accountingDateByBillId,
+    accountingDateByBillNumber,
+    accountingDateEnrichedCount,
   };
 
   if (result.ok) {
@@ -322,31 +398,32 @@ export async function getBudgetContext(req, { year, month = 0, deptCode = null }
   });
 
   const ledgerByDept = ledgerRes.ok
-    ? aggregateLedgerByDepartment(ledgerRes.payload, { year: y, month: m })
+    ? aggregateLedgerByDepartment(ledgerRes.payload, {
+        year: y,
+        month: m,
+        accountingDateByBillId: ledgerRes.accountingDateByBillId,
+        accountingDateByBillNumber: ledgerRes.accountingDateByBillNumber,
+      })
     : new Map();
   const deptActualOverride = targetDeptCode ? ledgerByDept.get(targetDeptCode) || new Map() : null;
 
+  // Gunakan HANYA alokasi eksplisit dari /accounting/pnl-budget (tanpa fallback bagi rata coa_master)
+  const explicitAccounts = upstream.accounts.map((a) => ({
+    ...a,
+    allocations: Array.isArray(a.explicit_allocations) ? a.explicit_allocations : [],
+  }));
+
   const lkDept = buildLkComparisonRows({
-    accounts: upstream.accounts,
-    actualByCoa: upstream.actualByCoa,
+    accounts: explicitAccounts,
     actualByCoaOverride: deptActualOverride,
     adjustmentImpact: impact,
     month: m,
     deptCode: targetDeptCode,
   });
 
-  // For transfer/topup dropdowns, only cost accounts owned by this department (or all cost accounts if none mapped yet)
+  // Hanya tampilkan akun biaya yang memang dialokasikan ke departemen ini di /accounting/pnl-budget
+  // (atau memiliki transaksi Analytic / adjustment departemen ini). Tidak fallback ke 120 COA korporat!
   const deptCostAccounts = lkDept.rows.filter((r) => r.is_cost);
-  const allCostAccounts = upstream.accounts
-    .filter((a) => !String(a.coa_code).startsWith('4') && !String(a.coa_code).startsWith('8'))
-    .map((a) => ({
-      coa_code: a.coa_code,
-      coa_name: a.coa_name,
-      account_group: a.account_group,
-      effective_projection: 0,
-      actual_amount: 0,
-      variance_idr: 0,
-    }));
 
   return {
     year: y,
@@ -361,11 +438,12 @@ export async function getBudgetContext(req, { year, month = 0, deptCode = null }
       can_access_all: actorDept.can_access_all,
     },
     departments: actorDept.departments,
-    dept_accounts: deptCostAccounts.length > 0 ? deptCostAccounts : allCostAccounts,
+    dept_accounts: deptCostAccounts,
     has_strict_dept_mapping: deptCostAccounts.length > 0,
     sources: {
       ...upstream.sources,
       ledger_analytic_ok: ledgerRes.ok,
+      accounting_date_enriched_count: ledgerRes.accountingDateEnrichedCount || 0,
       realization_mode: 'ANALYTIC_LEDGER',
     },
   };
@@ -436,8 +514,20 @@ export async function getDepartmentLkComparison(
   ]);
 
   const ledgerByDept = ledgerRes.ok
-    ? aggregateLedgerByDepartment(ledgerRes.payload, { year: y, month: m })
+    ? aggregateLedgerByDepartment(ledgerRes.payload, {
+        year: y,
+        month: m,
+        accountingDateByBillId: ledgerRes.accountingDateByBillId,
+        accountingDateByBillNumber: ledgerRes.accountingDateByBillNumber,
+      })
     : new Map();
+
+  // LK-Departemen memakai HANYA alokasi eksplisit dari /accounting/pnl-budget (department_allocations),
+  // TANPA fallback bagi rata coa_master (COA korporat / non-departemen tidak ikut dibagi ke departemen).
+  const explicitDeptAccounts = upstream.accounts.map((a) => ({
+    ...a,
+    allocations: Array.isArray(a.explicit_allocations) ? a.explicit_allocations : [],
+  }));
 
   const q = String(search || '').trim().toLowerCase();
   const departmentsData = [];
@@ -452,7 +542,7 @@ export async function getDepartmentLkComparison(
     const deptActualOverride = ledgerByDept.get(dept.dept_code) || new Map();
 
     const deptLk = buildLkComparisonRows({
-      accounts: upstream.accounts,
+      accounts: explicitDeptAccounts,
       actualByCoaOverride: deptActualOverride,
       adjustmentImpact: deptImpact,
       month: m,
@@ -469,8 +559,8 @@ export async function getDepartmentLkComparison(
 
     if (q && !deptMatchedQuery && visibleRows.length === 0) continue;
 
-    const transferOutTotal = Number(
-      visibleRows.reduce((acc, r) => acc + Number(r.transfer_out || 0), 0).toFixed(2),
+    const transferOutTotal = Math.round(
+      visibleRows.reduce((acc, r) => acc + Number(r.transfer_out || 0), 0),
     );
     const deptEffective = deptLk.summary.cost_effective_projection;
     const deptActual = deptLk.summary.cost_actual;
@@ -589,8 +679,8 @@ export async function getDepartmentLkComparison(
       account_count: 0,
     },
   );
-  const totalVariance = Number(
-    (summaryTotals.cost_effective_projection - summaryTotals.cost_actual).toFixed(2),
+  const totalVariance = Math.round(
+    summaryTotals.cost_effective_projection - summaryTotals.cost_actual,
   );
   const totalUtilization =
     summaryTotals.cost_effective_projection > 0
@@ -625,13 +715,14 @@ export async function getDepartmentLkComparison(
       dept_code: a.dept_code,
       source_coa_code: a.source_coa_code,
       target_coa_code: a.target_coa_code,
-      amount_idr: Number(a.amount_idr),
+      amount_idr: Math.round(Number(a.amount_idr)),
       reviewed_at: a.reviewed_at,
     })),
     sources: {
       ...upstream.sources,
       ledger_analytic_ok: ledgerRes.ok,
       ledger_row_count: ledgerRes.rowCount,
+      accounting_date_enriched_count: ledgerRes.accountingDateEnrichedCount || 0,
       realization_mode: 'ANALYTIC_LEDGER',
     },
   };
@@ -841,7 +932,7 @@ export async function createAdjustment(payload = {}, req = null) {
     throw err;
   }
 
-  const amount = Number(payload.amount_idr);
+  const amount = Math.round(Number(payload.amount_idr));
   if (!Number.isFinite(amount) || amount <= 0) {
     const err = new Error('Nominal pengajuan harus lebih besar dari 0.');
     err.status = 400;

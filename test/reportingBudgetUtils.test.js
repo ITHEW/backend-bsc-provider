@@ -272,3 +272,85 @@ test('aggregateLedgerByDepartment and buildLkComparisonRows use real Analytic Di
   const billNumbers = gaDoc.transactions.map((t) => t.bill_number).sort();
   assert.deepEqual(billNumbers, ['BILL/2026/02/0075', 'BILL/2026/02/0124']);
 });
+
+test('resolveAccountAllocations reads department_allocations and skips coa_master fallback when allowMasterFallback is false', () => {
+  const pnlAccountWithDeptAllocs = {
+    account_code: '63110012',
+    account_name: 'Biaya Alat Tulis Kantor',
+    projected_months: Array(12).fill(1000000),
+    department_allocations: [
+      {
+        department_code: 'GA',
+        department_name: 'General Affair',
+        allocation_percent: 20,
+        monthly_values: Array(12).fill(200000),
+      },
+      {
+        department_code: 'FAT',
+        department_name: 'Finance, Accounting & Tax',
+        allocation_percent: 30,
+        monthly_values: Array(12).fill(300000),
+      },
+    ],
+  };
+
+  const allocs = resolveAccountAllocations(pnlAccountWithDeptAllocs, null, {
+    allowMasterFallback: false,
+  });
+  assert.equal(allocs.length, 2);
+  assert.equal(allocs[0].dept_code, 'GA');
+  assert.equal(allocs[0].allocation_percent, 20);
+  assert.equal(allocs[1].dept_code, 'F&A');
+  assert.equal(allocs[1].allocation_percent, 30);
+
+  // Corporate CoA without department_allocations must NOT leak to Supply Chain via coa_master fallback
+  const corporateSalaryCoa = {
+    account_code: '61100102',
+    account_name: 'Gaji Pokok Karyawan',
+    projected_months: Array(12).fill(50000000),
+    department_allocations: [],
+  };
+  const masterWithSc = { owner_depts_json: JSON.stringify(['HX', 'SC', 'GA', 'F&A']) };
+  const strictAllocs = resolveAccountAllocations(corporateSalaryCoa, masterWithSc, {
+    allowMasterFallback: false,
+  });
+  assert.deepEqual(strictAllocs, []);
+});
+
+test('aggregateLedgerByDepartment strictly uses Accounting Date (account.move.date) and ignores Bill Date (invoice_date)', () => {
+  // Bill Date in January (2026-01-30), Accounting Date in February (2026-02-03) -> MUST be counted in February!
+  const ledgerPayload = {
+    data: {
+      rows: [
+        {
+          bill_id: 9001,
+          bill_number: 'BILL/2026/01/0999',
+          invoice_date: '2026-01-30',
+          date: '', // ledger-summary omitted date -> enriched from /accounting/ledger (account.move.date)
+          department_name: 'Finance & Accounting Dept / Biaya Kirim Dokumen',
+          account_code: '63110017',
+          account_name: 'Biaya Kirim Dokumen',
+          subtotal: 18000.4,
+        },
+      ],
+    },
+  };
+  const accountingDateByBillId = new Map([[9001, '2026-02-03']]);
+
+  const jan = aggregateLedgerByDepartment(ledgerPayload, {
+    year: 2026,
+    month: 1,
+    accountingDateByBillId,
+  });
+  assert.equal(jan.get('F&A'), undefined);
+
+  const feb = aggregateLedgerByDepartment(ledgerPayload, {
+    year: 2026,
+    month: 2,
+    accountingDateByBillId,
+  });
+  const doc = feb.get('F&A')?.get('63110017');
+  assert.equal(doc.total_amount, 18000); // Rounded integer Rupiah
+  assert.equal(doc.lines[0].date, '2026-02-03');
+  assert.equal(doc.lines[0].accounting_date, '2026-02-03');
+});
