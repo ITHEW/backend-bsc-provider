@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   aggregateLedgerByDepartment,
   buildLkComparisonRows,
+  classifyAccountType,
   computeApprovedAdjustmentImpact,
   extractLedgerDepartmentCode,
   extractLedgerRowYearMonth,
@@ -353,4 +354,66 @@ test('aggregateLedgerByDepartment strictly uses Accounting Date (account.move.da
   assert.equal(doc.total_amount, 18000); // Rounded integer Rupiah
   assert.equal(doc.lines[0].date, '2026-02-03');
   assert.equal(doc.lines[0].accounting_date, '2026-02-03');
+});
+
+test('classifyAccountType treats COST_OF_REVENUE (5xxx) and 42xxxxxx as costs, not REVENUE, so unbudgeted HPP is OVER_BUDGET', () => {
+  assert.deepEqual(classifyAccountType('51000001', 'COST_OF_REVENUE'), {
+    is_cost: true,
+    account_type: 'COGS',
+  });
+  assert.deepEqual(classifyAccountType('51100411', 'Costs of Revenue'), {
+    is_cost: true,
+    account_type: 'COGS',
+  });
+  assert.deepEqual(classifyAccountType('42100002', 'Operating Expenses'), {
+    is_cost: true,
+    account_type: 'OPEX',
+  });
+  assert.deepEqual(classifyAccountType('41100000', 'Revenue'), {
+    is_cost: false,
+    account_type: 'REVENUE',
+  });
+  assert.deepEqual(classifyAccountType('81100010', 'Other Income'), {
+    is_cost: false,
+    account_type: 'REVENUE',
+  });
+
+  // Unbudgeted HPP (Budget 0, Realisasi 1.050.000) MUST be included in cost_actual, negative variance, and OVER_BUDGET
+  const accounts = [
+    {
+      coa_code: '51000001',
+      coa_name: 'Harga Pokok Penjualan',
+      account_group: 'COST_OF_REVENUE',
+      monthly_projection: Array(12).fill(0),
+      allocations: [],
+    },
+    {
+      coa_code: '51100411',
+      coa_name: 'Biaya Penggunaan Gas LPG',
+      account_group: 'COST_OF_REVENUE',
+      monthly_projection: Array(12).fill(0),
+      allocations: [],
+    },
+  ];
+  const actualOverride = new Map([
+    ['51000001', { coa_code: '51000001', coa_name: 'Harga Pokok Penjualan', total_amount: 1050000, transaction_count: 1, lines: [] }],
+    ['51100411', { coa_code: '51100411', coa_name: 'Biaya Penggunaan Gas LPG', total_amount: 757680401, transaction_count: 71, lines: [] }],
+  ]);
+
+  const prodLk = buildLkComparisonRows({
+    accounts,
+    actualByCoaOverride: actualOverride,
+    adjustmentImpact: new Map(),
+    month: 0,
+    deptCode: 'PROD',
+  });
+
+  const hpp = prodLk.rows.find((r) => r.coa_code === '51000001');
+  assert.equal(hpp.is_cost, true);
+  assert.equal(hpp.account_type, 'COGS');
+  assert.equal(hpp.variance_idr, -1050000);
+  assert.equal(hpp.status, 'OVER_BUDGET');
+  assert.equal(prodLk.summary.cost_actual, 758730401);
+  assert.equal(prodLk.summary.cost_variance_idr, -758730401);
+  assert.equal(prodLk.summary.over_budget_count, 2);
 });

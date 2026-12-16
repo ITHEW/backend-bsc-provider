@@ -278,7 +278,39 @@ export function computeApprovedAdjustmentImpact(adjustments = [], { deptCode = n
 
 export function classifyAccountType(coaCode = '', sectionOrCategory = '') {
   const code = String(coaCode || '').trim();
-  const cat = String(sectionOrCategory || '').toLowerCase();
+  const cat = String(sectionOrCategory || '').trim().toLowerCase();
+
+  // 1. Cek HPP / Cost of Revenue DULU sebelum 'revenue' (karena 'cost_of_revenue' mengandung substring 'revenue'!)
+  if (
+    cat.includes('cost_of_revenue') ||
+    cat.includes('cost of revenue') ||
+    cat.includes('costs of revenue') ||
+    cat.includes('hpp') ||
+    cat.includes('cogs') ||
+    code.startsWith('5')
+  ) {
+    return { is_cost: true, account_type: 'COGS' };
+  }
+
+  // 2. Cek Beban Operasional / Beban Lain-lain / Depresiasi (termasuk 42xxxxxx seperti Biaya Pengiriman Lewat Darat)
+  if (
+    cat.includes('operating_expense') ||
+    cat.includes('operating expense') ||
+    cat.includes('other_expense') ||
+    cat.includes('other expense') ||
+    cat.includes('depreciation') ||
+    cat.includes('expense') ||
+    cat.includes('beban') ||
+    cat.includes('biaya') ||
+    code.startsWith('6') ||
+    code.startsWith('7') ||
+    code.startsWith('9') ||
+    code.startsWith('42')
+  ) {
+    return { is_cost: true, account_type: 'OPEX' };
+  }
+
+  // 3. Pendapatan / Revenue / Other Income (41xxxxxx, 8xxxxxxx)
   if (
     cat.includes('sales') ||
     cat.includes('revenue') ||
@@ -289,9 +321,7 @@ export function classifyAccountType(coaCode = '', sectionOrCategory = '') {
   ) {
     return { is_cost: false, account_type: 'REVENUE' };
   }
-  if (cat.includes('hpp') || cat.includes('cogs') || cat.includes('cost_of_revenue') || code.startsWith('5')) {
-    return { is_cost: true, account_type: 'COGS' };
-  }
+
   return { is_cost: true, account_type: 'OPEX' };
 }
 
