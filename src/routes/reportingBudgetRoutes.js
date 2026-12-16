@@ -6,6 +6,7 @@ import {
   createAdjustment,
   createNonRegularRequest,
   getBudgetContext,
+  getCoaTransactionDetails,
   getDepartmentLkComparison,
   getFinanceFullLkComparison,
   listAdjustments,
@@ -43,6 +44,21 @@ router.get('/lk/department', async (req, res, next) => {
       deptCode: req.query.dept_code || null,
       search: req.query.search || '',
       forceRefresh: String(req.query.refresh || '') === '1',
+    });
+    res.json({ status: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Detail Histori Transaksi per CoA (Lazy-load Product / Label & Vendor dari Odoo)
+router.get('/lk/coa-transactions', async (req, res, next) => {
+  try {
+    const data = await getCoaTransactionDetails(req, {
+      year: req.query.year,
+      month: req.query.month,
+      deptCode: req.query.dept_code || '',
+      coaCode: req.query.coa_code || '',
     });
     res.json({ status: true, data });
   } catch (err) {

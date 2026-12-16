@@ -5,6 +5,7 @@ import {
   buildLkComparisonRows,
   classifyAccountType,
   computeApprovedAdjustmentImpact,
+  enrichTransactionsWithOdooLines,
   extractLedgerDepartmentCode,
   extractLedgerRowYearMonth,
   generateRequestNo,
@@ -416,4 +417,64 @@ test('classifyAccountType treats COST_OF_REVENUE (5xxx) and 42xxxxxx as costs, n
   assert.equal(prodLk.summary.cost_actual, 758730401);
   assert.equal(prodLk.summary.cost_variance_idr, -758730401);
   assert.equal(prodLk.summary.over_budget_count, 2);
+});
+
+test('enrichTransactionsWithOdooLines replaces duplicate bill_number with Odoo Product/Label and Vendor', () => {
+  const baseTxs = [
+    {
+      date: '2026-11-30',
+      bill_id: 185,
+      bill_number: 'BILL/2026/11/0185',
+      product_name: '',
+      description: 'BILL/2026/11/0185',
+      vendor_name: '',
+      amount: 1500000,
+    },
+    {
+      date: '2026-11-30',
+      bill_id: 184,
+      bill_number: 'BILL/2026/11/0184',
+      product_name: '',
+      description: 'BILL/2026/11/0184',
+      vendor_name: '',
+      amount: 4000000,
+    },
+  ];
+
+  const billDetailsById = new Map([
+    [
+      185,
+      {
+        id: 185,
+        bill_number: 'BILL/2026/11/0185',
+        partner_name: 'PT. LINTAS JUARA TRASINDO',
+        date: '2026-11-30',
+        lines: [
+          { account_code: '42100002', label: '050/DO/HEW/11/2026', balance: 1500000 },
+          { account_code: '21210020', label: 'PPH 23', balance: -30000 },
+        ],
+      },
+    ],
+  ]);
+
+  const deptLines = [
+    {
+      move_id: [184, 'BILL/2026/11/0184'],
+      account_id: [10, '42100002 Biaya Pengiriman Lewat Darat'],
+      product_id: [77, 'Jasa Ekspedisi Darat Jakarta'],
+      partner_id: [22, 'PT. LINTAS JUARA TRASINDO'],
+      allocated_amount: 4000000,
+    },
+  ];
+
+  const enriched = enrichTransactionsWithOdooLines(baseTxs, {
+    deptLines,
+    billDetailsById,
+    coaCode: '42100002',
+  });
+
+  assert.equal(enriched[0].product_name, '050/DO/HEW/11/2026');
+  assert.equal(enriched[0].vendor_name, 'PT. LINTAS JUARA TRASINDO');
+  assert.equal(enriched[1].product_name, 'Jasa Ekspedisi Darat Jakarta');
+  assert.equal(enriched[1].vendor_name, 'PT. LINTAS JUARA TRASINDO');
 });

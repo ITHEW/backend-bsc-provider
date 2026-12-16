@@ -15,6 +15,7 @@ import {
   computeApprovedAdjustmentImpact,
   currentPeriod,
   dateRangeForYearMonth,
+  enrichTransactionsWithOdooLines,
   extractAccountMonthlyProjection,
   formatSqlDate,
   generateRequestNo,
@@ -28,7 +29,10 @@ import {
 const upstreamCache = new Map();
 const ledgerSummaryCache = new Map();
 const billAccountingDatesCache = new Map();
+const deptOdooLinesCache = new Map();
+const billDetailCache = new Map();
 const UPSTREAM_TTL_MS = 60 * 1000;
+const BILL_DETAIL_TTL_MS = 5 * 60 * 1000;
 
 async function fetchJsonSafe(url, headers = {}, timeoutMs = 10000) {
   const ctrl = new AbortController();
@@ -243,12 +247,12 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
 }
 
 /**
- * Mengambil peta Accounting Date (account.move.date) per bill_id & bill_number dari /accounting/ledger.
- * Dipakai bila baris /accounting/ledger-summary tidak membawa field date / accounting_date.
+ * Mengambil peta metadata bill (Accounting Date = account.move.date, partner_name/Vendor, reference)
+ * per bill_id & bill_number dari /accounting/ledger.
  */
 async function loadBillAccountingDatesMap({ year, headers = {}, timeoutMs = 12000, forceRefresh = false }) {
   const y = Number(year) || new Date().getFullYear();
-  const cacheKey = `bill-dates:${y}`;
+  const cacheKey = `bill-meta:${y}`;
   if (!forceRefresh) {
     const cached = billAccountingDatesCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -259,6 +263,8 @@ async function loadBillAccountingDatesMap({ year, headers = {}, timeoutMs = 1200
   const baseRoot = String(process.env.HEW_API_BASE_URL || 'https://herbaemas.com').replace(/\/+$/, '');
   const byId = new Map();
   const byNumber = new Map();
+  const metaById = new Map();
+  const metaByNumber = new Map();
   const maxPages = 10;
   const pageSize = 200;
 
@@ -273,19 +279,29 @@ async function loadBillAccountingDatesMap({ year, headers = {}, timeoutMs = 1200
     const rows = Array.isArray(container?.data) ? container.data : [];
     for (const b of rows) {
       const accDate = String(b?.accounting_date || b?.date || '').trim();
-      if (!/^\d{4}-\d{2}-\d{2}/.test(accDate)) continue;
-      const cleanDate = accDate.slice(0, 10);
+      const cleanDate = /^\d{4}-\d{2}-\d{2}/.test(accDate) ? accDate.slice(0, 10) : '';
+      const meta = {
+        date: cleanDate,
+        partner_name: String(b?.partner_name || '').trim(),
+        reference: String(b?.reference || b?.po_reference_hint || '').trim(),
+      };
       const id = Number(b?.id || b?.bill_id || 0);
-      if (id > 0) byId.set(id, cleanDate);
+      if (id > 0) {
+        if (cleanDate) byId.set(id, cleanDate);
+        metaById.set(id, meta);
+      }
       const num = String(b?.bill_number || b?.name || '').trim();
-      if (num) byNumber.set(num, cleanDate);
+      if (num) {
+        if (cleanDate) byNumber.set(num, cleanDate);
+        metaByNumber.set(num, meta);
+      }
     }
     const hasNext = Boolean(container?.pagination?.has_next);
     if (!hasNext || rows.length === 0) break;
   }
 
-  const data = { byId, byNumber, count: byId.size };
-  if (byId.size > 0 || byNumber.size > 0) {
+  const data = { byId, byNumber, metaById, metaByNumber, count: metaById.size };
+  if (metaById.size > 0 || metaByNumber.size > 0) {
     billAccountingDatesCache.set(cacheKey, { data, expiresAt: Date.now() + UPSTREAM_TTL_MS });
   }
   return data;
@@ -336,14 +352,12 @@ async function loadLedgerSummaryForYear({ year, authHeader = '', forceRefresh = 
           ? res.json
           : [];
 
-  const needsDateEnrichment = rawRows.some(
-    (r) => r && !String(r.accounting_date || '').trim() && !String(r.date || '').trim(),
-  );
-
   let accountingDateByBillId = null;
   let accountingDateByBillNumber = null;
+  let billMetaById = null;
+  let billMetaByNumber = null;
   let accountingDateEnrichedCount = 0;
-  if (res.ok && rawRows.length > 0 && needsDateEnrichment) {
+  if (res.ok && rawRows.length > 0) {
     const dateMap = await loadBillAccountingDatesMap({
       year: y,
       headers,
@@ -352,6 +366,8 @@ async function loadLedgerSummaryForYear({ year, authHeader = '', forceRefresh = 
     });
     accountingDateByBillId = dateMap.byId;
     accountingDateByBillNumber = dateMap.byNumber;
+    billMetaById = dateMap.metaById;
+    billMetaByNumber = dateMap.metaByNumber;
     accountingDateEnrichedCount = dateMap.count;
   }
 
@@ -362,6 +378,8 @@ async function loadLedgerSummaryForYear({ year, authHeader = '', forceRefresh = 
     rowCount: rawRows.length,
     accountingDateByBillId,
     accountingDateByBillNumber,
+    billMetaById,
+    billMetaByNumber,
     accountingDateEnrichedCount,
   };
 
@@ -369,6 +387,192 @@ async function loadLedgerSummaryForYear({ year, authHeader = '', forceRefresh = 
     ledgerSummaryCache.set(cacheKey, { data: result, expiresAt: Date.now() + UPSTREAM_TTL_MS });
   }
   return result;
+}
+
+async function loadOdooDepartmentLines({ year, rawDeptNames = [], headers = {}, timeoutMs = 10000 }) {
+  const y = Number(year) || new Date().getFullYear();
+  const baseRoot = String(process.env.HEW_API_BASE_URL || 'https://herbaemas.com').replace(/\/+$/, '');
+  const odooBase = String(process.env.ODOO_API_URL || `${baseRoot}/odoo/api`).replace(/\/+$/, '');
+  const allLines = [];
+
+  for (const rawName of rawDeptNames) {
+    const deptName = String(rawName || '').trim();
+    if (!deptName || deptName.toLowerCase() === 'tanpa departemen') continue;
+    const cacheKey = `${y}:${deptName}`;
+    const cached = deptOdooLinesCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      allLines.push(...cached.lines);
+      continue;
+    }
+
+    const linesForDept = [];
+    let offset = 0;
+    const limit = 200;
+    for (let page = 0; page < 6; page += 1) {
+      const qs = new URLSearchParams({
+        department: deptName,
+        year: String(y),
+        limit: String(limit),
+        offset: String(offset),
+      });
+      const res = await fetchJsonSafe(
+        `${odooBase}/accounts/budget-usage/department-lines?${qs.toString()}`,
+        headers,
+        timeoutMs,
+      );
+      if (!res.ok || res.json?.status === false) break;
+      const batch = Array.isArray(res.json?.data?.lines) ? res.json.data.lines : [];
+      linesForDept.push(...batch);
+      const hasMore = Boolean(res.json?.data?.has_more);
+      if (!hasMore || batch.length === 0) break;
+      offset += batch.length;
+    }
+
+    if (linesForDept.length > 0) {
+      deptOdooLinesCache.set(cacheKey, { lines: linesForDept, expiresAt: Date.now() + 2 * 60 * 1000 });
+      allLines.push(...linesForDept);
+    }
+  }
+
+  return allLines;
+}
+
+async function loadBillDetailsBatch({ billIds = [], headers = {}, timeoutMs = 8000 }) {
+  const baseRoot = String(process.env.HEW_API_BASE_URL || 'https://herbaemas.com').replace(/\/+$/, '');
+  const uniqueIds = Array.from(
+    new Set(billIds.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)),
+  ).slice(0, 40);
+
+  const map = new Map();
+  const toFetch = [];
+
+  for (const id of uniqueIds) {
+    const cached = billDetailCache.get(id);
+    if (cached && cached.expiresAt > Date.now()) {
+      map.set(id, cached.detail);
+    } else {
+      toFetch.push(id);
+    }
+  }
+
+  const batchSize = 8;
+  for (let i = 0; i < toFetch.length; i += batchSize) {
+    const slice = toFetch.slice(i, i + batchSize);
+    const results = await Promise.all(
+      slice.map(async (id) => {
+        const res = await fetchJsonSafe(`${baseRoot}/accounting/ledger/${id}`, headers, timeoutMs);
+        const detail = res.ok && res.json?.success !== false ? res.json?.data || res.json : null;
+        return { id, detail };
+      }),
+    );
+    for (const { id, detail } of results) {
+      if (detail && typeof detail === 'object') {
+        billDetailCache.set(id, { detail, expiresAt: Date.now() + BILL_DETAIL_TTL_MS });
+        map.set(id, detail);
+      }
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Lazy-load detail transaksi (Product / Label asli Odoo & Vendor) saat user membuka (expand) 1 CoA
+ * pada halaman /reporting-budget/lk-departemen.
+ */
+export async function getCoaTransactionDetails(
+  req,
+  { year, month = 0, deptCode = '', coaCode = '' } = {},
+) {
+  const y = Number(year) || new Date().getFullYear();
+  const m = Number(month) || 0;
+  const targetCoa = String(coaCode || '').trim();
+  if (!targetCoa) {
+    const err = new Error('Kode CoA wajib diisi.');
+    err.status = 400;
+    throw err;
+  }
+
+  const requestedDept = String(deptCode || '').trim();
+  const actorDept = await resolveEffectiveDept(req, requestedDept || null, {
+    allowOverrideForFinance: true,
+  });
+  const effectiveDeptCode =
+    actorDept.is_finance && requestedDept === '__UNMAPPED__'
+      ? '__UNMAPPED__'
+      : actorDept.dept_code;
+
+  const authHeader = req?.headers?.authorization || '';
+  const ledgerRes = await loadLedgerSummaryForYear({ year: y, authHeader });
+  if (!ledgerRes.ok) {
+    return { year: y, month: m, dept_code: effectiveDeptCode, coa_code: targetCoa, transactions: [] };
+  }
+
+  const ledgerByDept = aggregateLedgerByDepartment(ledgerRes.payload, {
+    year: y,
+    month: m,
+    accountingDateByBillId: ledgerRes.accountingDateByBillId,
+    accountingDateByBillNumber: ledgerRes.accountingDateByBillNumber,
+    billMetaById: ledgerRes.billMetaById,
+    billMetaByNumber: ledgerRes.billMetaByNumber,
+  });
+
+  const coaEntry = ledgerByDept.get(effectiveDeptCode)?.get(targetCoa);
+  if (!coaEntry || !coaEntry.lines?.length) {
+    return { year: y, month: m, dept_code: effectiveDeptCode, coa_code: targetCoa, transactions: [] };
+  }
+
+  let tokenHeader = authHeader;
+  if (!tokenHeader) {
+    try {
+      const token = await loginHewMain();
+      if (token) tokenHeader = `Bearer ${token}`;
+    } catch {
+      // continue without token
+    }
+  }
+  const headers = {
+    Accept: 'application/json',
+    ...(tokenHeader ? { Authorization: tokenHeader } : {}),
+  };
+
+  let enriched = coaEntry.lines;
+  const needsProduct = enriched.some((tx) => !tx.product_name);
+
+  if (needsProduct) {
+    // 1. Ambil cepat dari /odoo/api/accounts/budget-usage/department-lines untuk 1 departemen ini
+    const rawDeptNames = Array.isArray(coaEntry.raw_dept_names) ? coaEntry.raw_dept_names : [];
+    const deptLines =
+      rawDeptNames.length > 0
+        ? await loadOdooDepartmentLines({ year: y, rawDeptNames, headers })
+        : [];
+
+    enriched = enrichTransactionsWithOdooLines(enriched, {
+      deptLines,
+      coaCode: targetCoa,
+    });
+
+    // 2. Untuk baris yang masih belum dapat product/label, tarik langsung detail bill /accounting/ledger/:bill_id
+    const missingBillIds = enriched
+      .filter((tx) => !tx.product_name && tx.bill_id)
+      .map((tx) => tx.bill_id);
+
+    if (missingBillIds.length > 0) {
+      const billDetailsById = await loadBillDetailsBatch({ billIds: missingBillIds, headers });
+      enriched = enrichTransactionsWithOdooLines(enriched, {
+        billDetailsById,
+        coaCode: targetCoa,
+      });
+    }
+  }
+
+  return {
+    year: y,
+    month: m,
+    dept_code: effectiveDeptCode,
+    coa_code: targetCoa,
+    transactions: enriched,
+  };
 }
 
 function resolveDeptCostStatus(effectiveProjection, actualAmount, utilizationPct) {
@@ -403,6 +607,8 @@ export async function getBudgetContext(req, { year, month = 0, deptCode = null }
         month: m,
         accountingDateByBillId: ledgerRes.accountingDateByBillId,
         accountingDateByBillNumber: ledgerRes.accountingDateByBillNumber,
+        billMetaById: ledgerRes.billMetaById,
+        billMetaByNumber: ledgerRes.billMetaByNumber,
       })
     : new Map();
   const deptActualOverride = targetDeptCode ? ledgerByDept.get(targetDeptCode) || new Map() : null;
@@ -519,6 +725,8 @@ export async function getDepartmentLkComparison(
         month: m,
         accountingDateByBillId: ledgerRes.accountingDateByBillId,
         accountingDateByBillNumber: ledgerRes.accountingDateByBillNumber,
+        billMetaById: ledgerRes.billMetaById,
+        billMetaByNumber: ledgerRes.billMetaByNumber,
       })
     : new Map();
 

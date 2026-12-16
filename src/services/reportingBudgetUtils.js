@@ -362,12 +362,17 @@ export function extractLedgerRowYearMonth(row, accountingDateOverride = '') {
   return null;
 }
 
+function many2oneText(val) {
+  if (Array.isArray(val)) return String(val[1] || val[0] || '').trim();
+  return String(val || '').trim();
+}
+
 /**
- * Mengekstrak kode departemen kanonik dari baris /accounting/ledger-summary
- * (Analytic Distribution Odoo, mis. "Quality Research & Development Dept / Biaya Pengiriman").
+ * Mengekstrak nama departemen mentah (Analytic Account Odoo) dari baris /accounting/ledger-summary,
+ * mis. "Supply Chain Dept / Biaya Pengiriman Lewat Darat" -> "Supply Chain Dept".
  */
-export function extractLedgerDepartmentCode(row) {
-  if (!row || typeof row !== 'object') return '__UNMAPPED__';
+export function extractLedgerRawDepartmentName(row) {
+  if (!row || typeof row !== 'object') return '';
   const rawDept = String(
     row.department_name ||
       row.department ||
@@ -375,7 +380,7 @@ export function extractLedgerDepartmentCode(row) {
       row.analytic_name ||
       '',
   ).trim();
-  if (!rawDept) return '__UNMAPPED__';
+  if (!rawDept) return '';
 
   const accountName = String(row.account_name || row.account || '').trim();
   let deptOnly = rawDept;
@@ -388,11 +393,26 @@ export function extractLedgerDepartmentCode(row) {
   if (deptOnly.includes(' / ')) {
     deptOnly = deptOnly.split(' / ')[0].trim();
   }
+  return deptOnly;
+}
+
+/**
+ * Mengekstrak kode departemen kanonik dari baris /accounting/ledger-summary
+ * (Analytic Distribution Odoo, mis. "Quality Research & Development Dept / Biaya Pengiriman").
+ */
+export function extractLedgerDepartmentCode(row) {
+  const deptOnly = extractLedgerRawDepartmentName(row);
   if (!deptOnly || deptOnly.toLowerCase() === 'tanpa departemen') {
     return '__UNMAPPED__';
   }
-
   return normalizeDepartmentCodeAlias(deptOnly, deptOnly) || '__UNMAPPED__';
+}
+
+function cleanProductOrLabel(candidate, billNumber = '') {
+  const text = String(candidate || '').trim();
+  if (!text || text === '-' || text === '—') return '';
+  if (billNumber && text.toUpperCase() === String(billNumber).trim().toUpperCase()) return '';
+  return text;
 }
 
 /**
@@ -402,7 +422,14 @@ export function extractLedgerDepartmentCode(row) {
  */
 export function aggregateLedgerByDepartment(
   ledgerPayload,
-  { year = 0, month = 0, accountingDateByBillId = null, accountingDateByBillNumber = null } = {},
+  {
+    year = 0,
+    month = 0,
+    accountingDateByBillId = null,
+    accountingDateByBillNumber = null,
+    billMetaById = null,
+    billMetaByNumber = null,
+  } = {},
 ) {
   let rawRows = [];
   if (Array.isArray(ledgerPayload?.data?.rows)) rawRows = ledgerPayload.data.rows;
@@ -419,8 +446,14 @@ export function aggregateLedgerByDepartment(
     const billId = Number(row.bill_id || row.move_id || 0) || null;
     const billNumber = String(row.bill_number || row.move_name || row.name || '-').trim() || '-';
 
+    const billMeta =
+      (billId && billMetaById instanceof Map ? billMetaById.get(billId) : null) ||
+      (billNumber !== '-' && billMetaByNumber instanceof Map ? billMetaByNumber.get(billNumber) : null) ||
+      null;
+
     // Gunakan Accounting Date (account.move.date), BUKAN invoice_date / bill_date
     const enrichedDate =
+      billMeta?.date ||
       (billId && accountingDateByBillId instanceof Map ? accountingDateByBillId.get(billId) : '') ||
       (billNumber !== '-' && accountingDateByBillNumber instanceof Map
         ? accountingDateByBillNumber.get(billNumber)
@@ -433,6 +466,7 @@ export function aggregateLedgerByDepartment(
       if (!ym || ym.month !== targetMonth) continue;
     }
 
+    const rawDeptName = extractLedgerRawDepartmentName(row);
     const deptCode = extractLedgerDepartmentCode(row);
     const coaCode = String(row.account_code || row.code || '').trim();
     if (!coaCode) continue;
@@ -441,9 +475,18 @@ export function aggregateLedgerByDepartment(
     if (!Number.isFinite(amount)) continue;
 
     const coaName = String(row.account_name || row.account || coaCode).trim();
-    const description = String(
-      row.description || row.line_name || row.label || row.name || billNumber || '-',
+    const productCandidate =
+      cleanProductOrLabel(row.product_name, billNumber) ||
+      cleanProductOrLabel(many2oneText(row.product_id), billNumber) ||
+      cleanProductOrLabel(row.product, billNumber) ||
+      cleanProductOrLabel(row.label, billNumber) ||
+      cleanProductOrLabel(row.line_name, billNumber) ||
+      cleanProductOrLabel(row.description, billNumber);
+    const vendorName = String(
+      row.partner_name || row.vendor_name || billMeta?.partner_name || '',
     ).trim();
+    const reference = String(row.reference || billMeta?.reference || '').trim();
+    const description = productCandidate || reference || billNumber;
 
     if (!byDept.has(deptCode)) {
       byDept.set(deptCode, new Map());
@@ -455,10 +498,14 @@ export function aggregateLedgerByDepartment(
         coa_name: coaName,
         total_amount: 0,
         transaction_count: 0,
+        raw_dept_names: [],
         lines: [],
       });
     }
     const entry = coaMap.get(coaCode);
+    if (rawDeptName && !entry.raw_dept_names.includes(rawDeptName)) {
+      entry.raw_dept_names.push(rawDeptName);
+    }
     const roundedAmount = Math.round(amount);
     entry.total_amount = Math.round(entry.total_amount + roundedAmount);
     entry.transaction_count += 1;
@@ -467,7 +514,11 @@ export function aggregateLedgerByDepartment(
       accounting_date: rawAccountingDate || null,
       bill_id: billId,
       bill_number: billNumber,
+      product_name: productCandidate || '',
       description: description || billNumber,
+      vendor_name: vendorName || '',
+      reference: reference || '',
+      raw_dept_name: rawDeptName || '',
       amount: roundedAmount,
     });
   }
@@ -482,6 +533,148 @@ export function aggregateLedgerByDepartment(
   }
 
   return byDept;
+}
+
+/**
+ * Memperkaya daftar transaksi CoA dengan Product / Label asli Odoo (account.move.line product_id / label)
+ * dari /odoo/api/accounts/budget-usage/department-lines dan/atau detail /accounting/ledger/:bill_id.
+ */
+export function enrichTransactionsWithOdooLines(
+  transactions = [],
+  { deptLines = [], billDetailsById = new Map(), coaCode = '' } = {},
+) {
+  const targetCoa = String(coaCode || '').trim();
+
+  // Indeks kandidat dari department-lines berdasarkan bill_id & bill_number
+  const deptLinePoolById = new Map();
+  const deptLinePoolByNum = new Map();
+  for (const line of Array.isArray(deptLines) ? deptLines : []) {
+    const accLabel = many2oneText(line?.account_id) || String(line?.account_code || '').trim();
+    const accCode = accLabel.match(/^([A-Z0-9._-]+)/i)?.[1] || String(line?.account_code || '').trim();
+    if (targetCoa && accCode && accCode !== targetCoa) continue;
+
+    const moveId = Array.isArray(line?.move_id) ? Number(line.move_id[0]) : Number(line?.bill_id || 0);
+    const moveNum = Array.isArray(line?.move_id)
+      ? String(line.move_id[1] || '').trim()
+      : String(line?.bill_number || line?.move_name || '').trim();
+    const productLabel =
+      cleanProductOrLabel(many2oneText(line?.product_id), moveNum) ||
+      cleanProductOrLabel(line?.product_name, moveNum) ||
+      cleanProductOrLabel(line?.description, moveNum) ||
+      cleanProductOrLabel(line?.label, moveNum) ||
+      cleanProductOrLabel(line?.name, moveNum);
+    if (!productLabel) continue;
+
+    const item = {
+      product_name: productLabel,
+      vendor_name: many2oneText(line?.partner_id) || String(line?.partner_name || '').trim(),
+      amount: Math.round(Number(line?.allocated_amount ?? line?.subtotal ?? line?.amount ?? line?.balance ?? 0)),
+      used: false,
+    };
+    if (moveId > 0) {
+      if (!deptLinePoolById.has(moveId)) deptLinePoolById.set(moveId, []);
+      deptLinePoolById.get(moveId).push(item);
+    }
+    if (moveNum) {
+      if (!deptLinePoolByNum.has(moveNum)) deptLinePoolByNum.set(moveNum, []);
+      deptLinePoolByNum.get(moveNum).push(item);
+    }
+  }
+
+  // Indeks kandidat dari /accounting/ledger/:bill_id
+  const detailLinePoolById = new Map();
+  if (billDetailsById instanceof Map) {
+    for (const [billId, detail] of billDetailsById.entries()) {
+      const billNum = String(detail?.bill_number || '').trim();
+      const lines = Array.isArray(detail?.lines) ? detail.lines : [];
+      const matching = [];
+      for (const l of lines) {
+        const lCode = String(l?.account_code || '').trim();
+        if (targetCoa && lCode && lCode !== targetCoa) continue;
+        const prod =
+          cleanProductOrLabel(l?.product_name, billNum) ||
+          cleanProductOrLabel(many2oneText(l?.product_id), billNum) ||
+          cleanProductOrLabel(l?.label, billNum) ||
+          cleanProductOrLabel(l?.name, billNum);
+        if (!prod) continue;
+        matching.push({
+          product_name: prod,
+          vendor_name: String(detail?.partner_name || '').trim(),
+          date: String(detail?.date || '').trim(),
+          amount: Math.round(Math.abs(Number(l?.balance ?? l?.debit ?? l?.subtotal ?? 0))),
+          used: false,
+        });
+      }
+      detailLinePoolById.set(Number(billId), {
+        partner_name: String(detail?.partner_name || '').trim(),
+        date: String(detail?.date || '').trim(),
+        reference: String(detail?.reference || '').trim(),
+        lines: matching,
+      });
+    }
+  }
+
+  function pickFromPool(pool, txAmount) {
+    if (!Array.isArray(pool) || !pool.length) return null;
+    const exactUnused = pool.find(
+      (item) => !item.used && Math.abs(Math.abs(item.amount) - Math.abs(txAmount)) <= 2,
+    );
+    if (exactUnused) {
+      exactUnused.used = true;
+      return exactUnused;
+    }
+    const anyUnused = pool.find((item) => !item.used);
+    if (anyUnused) {
+      anyUnused.used = true;
+      return anyUnused;
+    }
+    return pool[0];
+  }
+
+  return (Array.isArray(transactions) ? transactions : []).map((tx) => {
+    const existingProd = cleanProductOrLabel(tx.product_name, tx.bill_number);
+    let productName = existingProd;
+    let vendorName = String(tx.vendor_name || '').trim();
+    let date = String(tx.date || '').trim();
+    let reference = String(tx.reference || '').trim();
+
+    const billId = Number(tx.bill_id || 0);
+    const billNum = String(tx.bill_number || '').trim();
+    const txAmount = Number(tx.amount || 0);
+
+    // 1. Coba ambil dari /accounting/ledger/:bill_id (paling presisi: berisi line.label & partner_name)
+    const detailEntry = billId > 0 ? detailLinePoolById.get(billId) : null;
+    if (detailEntry) {
+      if (!vendorName && detailEntry.partner_name) vendorName = detailEntry.partner_name;
+      if ((!date || date === '-') && detailEntry.date) date = detailEntry.date;
+      if (!reference && detailEntry.reference) reference = detailEntry.reference;
+      if (!productName) {
+        const hit = pickFromPool(detailEntry.lines, txAmount);
+        if (hit) productName = hit.product_name;
+      }
+    }
+
+    // 2. Coba ambil dari /odoo/api/accounts/budget-usage/department-lines
+    if (!productName) {
+      const pool =
+        (billId > 0 ? deptLinePoolById.get(billId) : null) ||
+        (billNum ? deptLinePoolByNum.get(billNum) : null);
+      const hit = pickFromPool(pool, txAmount);
+      if (hit) {
+        productName = hit.product_name;
+        if (!vendorName && hit.vendor_name) vendorName = hit.vendor_name;
+      }
+    }
+
+    return {
+      ...tx,
+      date: date || tx.date || '-',
+      product_name: productName || '',
+      vendor_name: vendorName || '',
+      reference: reference || '',
+      description: productName || reference || tx.description || tx.bill_number || '-',
+    };
+  });
 }
 
 /**
