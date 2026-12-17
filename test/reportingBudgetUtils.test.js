@@ -478,3 +478,49 @@ test('enrichTransactionsWithOdooLines replaces duplicate bill_number with Odoo P
   assert.equal(enriched[1].product_name, 'Jasa Ekspedisi Darat Jakarta');
   assert.equal(enriched[1].vendor_name, 'PT. LINTAS JUARA TRASINDO');
 });
+
+test('enrichTransactionsWithOdooLines aggregates multi-item lines on the same bill and CoA with full line_items breakdown', () => {
+  const billDetailsById = new Map([
+    [
+      229346,
+      {
+        id: 229346,
+        bill_number: 'BILL/2026/10/0112',
+        partner_name: 'TB ANEKA PUTRA',
+        date: '2026-10-21',
+        lines: [
+          { account_code: '63110054', label: 'Cat dinding jotun majestik sense base A ( 20 kg)', balance: 2186000 },
+          { account_code: '63110054', label: 'Gypsum plafon gypsum 1lembar', balance: 72500 },
+          { account_code: '63110054', label: 'Sekrup gypsum 3 cm', balance: 8000 },
+          { account_code: '63110054', label: 'Semen MU 200 (3 zak)', balance: 195000 },
+          { account_code: '63110054', label: 'Semen merdeka hitam (1 zak)', balance: 58000 },
+          { account_code: '63110054', label: 'Pasir 1 gerobak', balance: 400000 },
+          { account_code: '51100443', label: 'Sparepart Engsel stainless 4 inch', balance: 405000 },
+        ],
+      },
+    ],
+  ]);
+
+  // GA 63110054 (aggregated 6 items = 2,919,500)
+  const gaEnriched = enrichTransactionsWithOdooLines(
+    [{ date: '2026-10-21', bill_id: 229346, bill_number: 'BILL/2026/10/0112', product_name: '', amount: 2919500 }],
+    { billDetailsById, coaCode: '63110054' },
+  );
+  assert.equal(
+    gaEnriched[0].product_name,
+    'Cat dinding jotun majestik sense base A ( 20 kg) (+5 item lainnya)',
+  );
+  assert.equal(gaEnriched[0].line_items.length, 6);
+  assert.equal(
+    gaEnriched[0].line_items.reduce((s, li) => s + li.amount, 0),
+    2919500,
+  );
+
+  // PROD 51100443 (single item = 405,000) -> no multi-item suffix
+  const prodEnriched = enrichTransactionsWithOdooLines(
+    [{ date: '2026-10-21', bill_id: 229346, bill_number: 'BILL/2026/10/0112', product_name: '', amount: 405000 }],
+    { billDetailsById, coaCode: '51100443' },
+  );
+  assert.equal(prodEnriched[0].product_name, 'Sparepart Engsel stainless 4 inch');
+  assert.equal(prodEnriched[0].line_items.length, 0);
+});

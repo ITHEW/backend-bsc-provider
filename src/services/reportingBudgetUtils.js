@@ -614,26 +614,66 @@ export function enrichTransactionsWithOdooLines(
     }
   }
 
-  function pickFromPool(pool, txAmount) {
+  function resolvePoolMatch(pool, txAmount, isSingleRowForBill) {
     if (!Array.isArray(pool) || !pool.length) return null;
     const exactUnused = pool.find(
       (item) => !item.used && Math.abs(Math.abs(item.amount) - Math.abs(txAmount)) <= 2,
     );
     if (exactUnused) {
       exactUnused.used = true;
-      return exactUnused;
+      return {
+        product_name: exactUnused.product_name,
+        vendor_name: exactUnused.vendor_name || '',
+        line_items: [],
+      };
     }
+
+    // Jika 1 baris transaksi ledger-summary merupakan gabungan beberapa baris item pada bill + CoA yang sama
+    if (isSingleRowForBill && pool.length > 1) {
+      const unusedPool = pool.filter((item) => !item.used);
+      if (unusedPool.length > 1) {
+        const sumPool = unusedPool.reduce((sum, item) => sum + Math.abs(Number(item.amount || 0)), 0);
+        if (Math.abs(sumPool - Math.abs(txAmount)) <= Math.max(5, unusedPool.length * 2)) {
+          for (const item of unusedPool) item.used = true;
+          return {
+            product_name: `${unusedPool[0].product_name} (+${unusedPool.length - 1} item lainnya)`,
+            vendor_name: unusedPool[0].vendor_name || '',
+            line_items: unusedPool.map((item) => ({
+              product_name: item.product_name,
+              amount: item.amount,
+            })),
+          };
+        }
+      }
+    }
+
     const anyUnused = pool.find((item) => !item.used);
     if (anyUnused) {
       anyUnused.used = true;
-      return anyUnused;
+      return {
+        product_name: anyUnused.product_name,
+        vendor_name: anyUnused.vendor_name || '',
+        line_items: [],
+      };
     }
-    return pool[0];
+    return {
+      product_name: pool[0].product_name,
+      vendor_name: pool[0].vendor_name || '',
+      line_items: [],
+    };
   }
 
-  return (Array.isArray(transactions) ? transactions : []).map((tx) => {
+  const txList = Array.isArray(transactions) ? transactions : [];
+  const countByBillKey = new Map();
+  for (const tx of txList) {
+    const key = Number(tx.bill_id || 0) > 0 ? `id:${Number(tx.bill_id)}` : `num:${String(tx.bill_number || '').trim()}`;
+    countByBillKey.set(key, (countByBillKey.get(key) || 0) + 1);
+  }
+
+  return txList.map((tx) => {
     const existingProd = cleanProductOrLabel(tx.product_name, tx.bill_number);
     let productName = existingProd;
+    let lineItems = Array.isArray(tx.line_items) ? tx.line_items : [];
     let vendorName = String(tx.vendor_name || '').trim();
     let date = String(tx.date || '').trim();
     let reference = String(tx.reference || '').trim();
@@ -641,6 +681,8 @@ export function enrichTransactionsWithOdooLines(
     const billId = Number(tx.bill_id || 0);
     const billNum = String(tx.bill_number || '').trim();
     const txAmount = Number(tx.amount || 0);
+    const billKey = billId > 0 ? `id:${billId}` : `num:${billNum}`;
+    const isSingleRowForBill = (countByBillKey.get(billKey) || 0) === 1;
 
     // 1. Coba ambil dari /accounting/ledger/:bill_id (paling presisi: berisi line.label & partner_name)
     const detailEntry = billId > 0 ? detailLinePoolById.get(billId) : null;
@@ -649,8 +691,11 @@ export function enrichTransactionsWithOdooLines(
       if ((!date || date === '-') && detailEntry.date) date = detailEntry.date;
       if (!reference && detailEntry.reference) reference = detailEntry.reference;
       if (!productName) {
-        const hit = pickFromPool(detailEntry.lines, txAmount);
-        if (hit) productName = hit.product_name;
+        const hit = resolvePoolMatch(detailEntry.lines, txAmount, isSingleRowForBill);
+        if (hit) {
+          productName = hit.product_name;
+          if (hit.line_items.length > 1) lineItems = hit.line_items;
+        }
       }
     }
 
@@ -659,9 +704,10 @@ export function enrichTransactionsWithOdooLines(
       const pool =
         (billId > 0 ? deptLinePoolById.get(billId) : null) ||
         (billNum ? deptLinePoolByNum.get(billNum) : null);
-      const hit = pickFromPool(pool, txAmount);
+      const hit = resolvePoolMatch(pool, txAmount, isSingleRowForBill);
       if (hit) {
         productName = hit.product_name;
+        if (hit.line_items.length > 1) lineItems = hit.line_items;
         if (!vendorName && hit.vendor_name) vendorName = hit.vendor_name;
       }
     }
@@ -670,6 +716,7 @@ export function enrichTransactionsWithOdooLines(
       ...tx,
       date: date || tx.date || '-',
       product_name: productName || '',
+      line_items: lineItems,
       vendor_name: vendorName || '',
       reference: reference || '',
       description: productName || reference || tx.description || tx.bill_number || '-',
