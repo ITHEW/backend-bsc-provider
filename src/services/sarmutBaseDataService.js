@@ -218,6 +218,19 @@ export async function updateParameter(id, payload = {}, req = null) {
         : 0;
   const actor = String(req?.user?.username || 'finance');
 
+  const PROTECTED_SYSTEM_PARAM_CODES = new Set([
+    'CHEM_NITRIC',
+    'CHEM_CITRIC',
+    'CHEM_SOIL',
+    'UTIL_GAS',
+    'FIN_PREV_REVENUE',
+  ]);
+  if (PROTECTED_SYSTEM_PARAM_CODES.has(before.param_code) && paramCode !== before.param_code) {
+    const err = new Error(`Kode parameter sistem "${before.param_code}" tidak dapat diubah.`);
+    err.status = 400;
+    throw err;
+  }
+
   try {
     await pool.query(
       `UPDATE sarmut_base_parameters
@@ -573,7 +586,7 @@ export async function savePeriodDrafts({ period, items = [], revisionReason = ''
   );
   const existingMap = new Map(existingRows.map((r) => [Number(r.parameter_id), r]));
 
-  // Check if any already-published item is being modified without revision reason
+  // Check if any already-published item is being cleared or modified without revision reason
   let touchesPublished = false;
   for (const item of items) {
     const paramId = Number(item.parameter_id);
@@ -582,6 +595,13 @@ export async function savePeriodDrafts({ period, items = [], revisionReason = ''
       const nextVal = item.value_num === '' || item.value_num === null || item.value_num === undefined
         ? null
         : Number(item.value_num);
+      if (nextVal === null || !Number.isFinite(nextVal)) {
+        const err = new Error(
+          'Nilai parameter yang sudah dipublikasikan tidak dapat dikosongkan langsung. Gunakan tombol "Tarik Publikasi" terlebih dahulu.',
+        );
+        err.status = 400;
+        throw err;
+      }
       const prevVal = existing.value_num !== null ? Number(existing.value_num) : null;
       const nextNotes = String(item.notes ?? '').trim();
       const prevNotes = String(existing.notes ?? '').trim();
@@ -746,43 +766,53 @@ export async function copyFromPreviousMonth({ period, overwriteDrafts = false } 
   let copiedCount = 0;
   let skippedCount = 0;
 
-  for (const prev of prevRows) {
-    const existing = curMap.get(Number(prev.parameter_id));
-    if (existing && existing.status === 'PUBLISHED') {
-      skippedCount += 1;
-      continue;
-    }
-    if (existing && existing.value_num !== null && !overwriteDrafts) {
-      skippedCount += 1;
-      continue;
-    }
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    for (const prev of prevRows) {
+      const existing = curMap.get(Number(prev.parameter_id));
+      if (existing && existing.status === 'PUBLISHED') {
+        skippedCount += 1;
+        continue;
+      }
+      if (existing && existing.value_num !== null && !overwriteDrafts) {
+        skippedCount += 1;
+        continue;
+      }
 
-    const detail = JSON.stringify({
-      copied_from_period: prevPer,
-      copied_from_status: prev.status,
-    });
+      const detail = JSON.stringify({
+        copied_from_period: prevPer,
+        copied_from_status: prev.status,
+      });
 
-    await pool.query(
-      `INSERT INTO sarmut_base_values
-         (period, parameter_id, value_num, source_type, source_detail_json, effective_date, notes, status, revision_no, updated_by)
-       VALUES (?, ?, ?, 'COPIED_PREV_MONTH', ?, ?, ?, 'DRAFT', 1, ?)
-       ON DUPLICATE KEY UPDATE
-         value_num = VALUES(value_num),
-         source_type = VALUES(source_type),
-         source_detail_json = VALUES(source_detail_json),
-         notes = VALUES(notes),
-         updated_by = VALUES(updated_by)`,
-      [
-        period,
-        prev.parameter_id,
-        prev.value_num,
-        detail,
-        `${period}-01`,
-        prev.notes || `Disalin dari periode ${prevPer}`,
-        actor,
-      ],
-    );
-    copiedCount += 1;
+      await conn.query(
+        `INSERT INTO sarmut_base_values
+           (period, parameter_id, value_num, source_type, source_detail_json, effective_date, notes, status, revision_no, updated_by)
+         VALUES (?, ?, ?, 'COPIED_PREV_MONTH', ?, ?, ?, 'DRAFT', 1, ?)
+         ON DUPLICATE KEY UPDATE
+           value_num = VALUES(value_num),
+           source_type = VALUES(source_type),
+           source_detail_json = VALUES(source_detail_json),
+           notes = VALUES(notes),
+           updated_by = VALUES(updated_by)`,
+        [
+          period,
+          prev.parameter_id,
+          prev.value_num,
+          detail,
+          `${period}-01`,
+          prev.notes || `Disalin dari periode ${prevPer}`,
+          actor,
+        ],
+      );
+      copiedCount += 1;
+    }
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
   }
 
   await recordAuditLog({
@@ -798,7 +828,10 @@ export async function copyFromPreviousMonth({ period, overwriteDrafts = false } 
   return { ...data, copy_result: { from_period: prevPer, copied_count: copiedCount, skipped_count: skippedCount } };
 }
 
-export async function publishPeriod({ period, parameterIds = null, revisionReason = '' } = {}, req = null) {
+export async function publishPeriod(
+  { period, parameterIds = null, items = null, revisionReason = '' } = {},
+  req = null,
+) {
   if (!isValidPeriod(period)) {
     const err = new Error('Format periode tidak valid. Gunakan YYYY-MM.');
     err.status = 400;
@@ -807,37 +840,175 @@ export async function publishPeriod({ period, parameterIds = null, revisionReaso
 
   const actor = String(req?.user?.username || 'finance');
   const trimmedReason = String(revisionReason || '').trim().slice(0, 500) || null;
-
-  let query = `
-    SELECT v.*, p.param_code, p.param_name
-    FROM sarmut_base_values v
-    INNER JOIN sarmut_base_parameters p ON p.id = v.parameter_id AND p.is_active = 1
-    WHERE v.period = ? AND v.value_num IS NOT NULL
-  `;
-  const params = [period];
-  if (Array.isArray(parameterIds) && parameterIds.length > 0) {
-    const cleanIds = parameterIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
-    if (cleanIds.length > 0) {
-      query += ' AND v.parameter_id IN (?)';
-      params.push(cleanIds);
-    }
-  }
-
-  const [candidates] = await pool.query(query, params);
-  if (candidates.length === 0) {
-    const err = new Error(`Belum ada nilai parameter yang terisi untuk dipublikasikan pada periode ${period}.`);
-    err.status = 400;
-    throw err;
-  }
-
-  const draftIds = candidates.filter((c) => c.status !== 'PUBLISHED').map((c) => c.id);
-  const republishedIds = candidates.filter((c) => c.status === 'PUBLISHED').map((c) => c.id);
+  const pendingItems = Array.isArray(items) ? items : [];
 
   const conn = await pool.getConnection();
+  let revisedIds = [];
+  let draftIds = [];
+  let republishedIds = [];
+  let candidates = [];
+
   try {
     await conn.beginTransaction();
 
-    if (draftIds.length > 0) {
+    // Jika payload menyertakan perubahan dirty (items), simpan & publikasikan dalam 1 transaksi atomik
+    // agar revision_no hanya bertambah +1 tepat untuk parameter yang benar-benar berubah.
+    if (pendingItems.length > 0) {
+      const [existingRows] = await conn.query(
+        `SELECT * FROM sarmut_base_values WHERE period = ?`,
+        [period],
+      );
+      const existingMap = new Map(existingRows.map((r) => [Number(r.parameter_id), r]));
+
+      let touchesPublished = false;
+      for (const item of pendingItems) {
+        const paramId = Number(item.parameter_id);
+        const existing = existingMap.get(paramId);
+        if (existing && existing.status === 'PUBLISHED') {
+          const nextVal =
+            item.value_num === '' || item.value_num === null || item.value_num === undefined
+              ? null
+              : Number(item.value_num);
+          if (nextVal === null || !Number.isFinite(nextVal)) {
+            const err = new Error(
+              'Nilai parameter yang sudah dipublikasikan tidak dapat dikosongkan langsung. Gunakan tombol "Tarik Publikasi" terlebih dahulu.',
+            );
+            err.status = 400;
+            throw err;
+          }
+          const prevVal = existing.value_num !== null ? Number(existing.value_num) : null;
+          const nextNotes = String(item.notes ?? '').trim();
+          const prevNotes = String(existing.notes ?? '').trim();
+          if (nextVal !== prevVal || nextNotes !== prevNotes) {
+            touchesPublished = true;
+          }
+        }
+      }
+      if (touchesPublished && !trimmedReason) {
+        const err = new Error('Alasan revisi wajib diisi saat mengubah data yang sudah dipublikasikan.');
+        err.status = 400;
+        throw err;
+      }
+
+      for (const item of pendingItems) {
+        const paramId = Number(item.parameter_id);
+        if (!Number.isInteger(paramId) || paramId <= 0) continue;
+
+        const hasVal =
+          item.value_num !== '' &&
+          item.value_num !== null &&
+          item.value_num !== undefined &&
+          Number.isFinite(Number(item.value_num));
+
+        const existing = existingMap.get(paramId);
+        if (!hasVal) {
+          if (existing && existing.status === 'DRAFT') {
+            await conn.query(`DELETE FROM sarmut_base_values WHERE id = ?`, [existing.id]);
+          }
+          continue;
+        }
+
+        const valueNum = Number(item.value_num);
+        const sourceType = normalizeSourceType(item.source_type || existing?.source_type || 'MANUAL');
+        const sourceDetailJson =
+          item.source_detail !== undefined
+            ? item.source_detail
+              ? JSON.stringify(item.source_detail)
+              : null
+            : existing?.source_detail_json
+              ? typeof existing.source_detail_json === 'string'
+                ? existing.source_detail_json
+                : JSON.stringify(existing.source_detail_json)
+              : null;
+        const effectiveDate = formatSqlDate(
+          item.effective_date || existing?.effective_date,
+          `${period}-01`,
+        );
+        const notes = String(item.notes ?? '').trim().slice(0, 500) || null;
+
+        if (existing && existing.status === 'PUBLISHED') {
+          const prevVal = existing.value_num !== null ? Number(existing.value_num) : null;
+          const prevNotes = String(existing.notes ?? '').trim();
+          if (prevVal !== valueNum || prevNotes !== String(notes || '')) {
+            await conn.query(
+              `UPDATE sarmut_base_values
+               SET value_num = ?, source_type = ?, source_detail_json = ?, effective_date = ?,
+                   notes = ?, revision_no = revision_no + 1, revision_reason = ?,
+                   published_by = ?, published_at = NOW(), updated_by = ?
+               WHERE id = ?`,
+              [
+                valueNum,
+                sourceType,
+                sourceDetailJson,
+                effectiveDate,
+                notes,
+                trimmedReason,
+                actor,
+                actor,
+                existing.id,
+              ],
+            );
+            revisedIds.push(existing.id);
+          }
+        } else {
+          await conn.query(
+            `INSERT INTO sarmut_base_values
+               (period, parameter_id, value_num, source_type, source_detail_json, effective_date, notes, status, revision_no, revision_reason, published_by, published_at, updated_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'PUBLISHED', 1, ?, ?, NOW(), ?)
+             ON DUPLICATE KEY UPDATE
+               value_num = VALUES(value_num),
+               source_type = VALUES(source_type),
+               source_detail_json = VALUES(source_detail_json),
+               effective_date = VALUES(effective_date),
+               notes = VALUES(notes),
+               status = 'PUBLISHED',
+               revision_reason = COALESCE(VALUES(revision_reason), revision_reason),
+               published_by = VALUES(published_by),
+               published_at = NOW(),
+               updated_by = VALUES(updated_by)`,
+            [
+              period,
+              paramId,
+              valueNum,
+              sourceType,
+              sourceDetailJson,
+              effectiveDate,
+              notes,
+              trimmedReason,
+              actor,
+              actor,
+            ],
+          );
+          if (existing?.id) draftIds.push(existing.id);
+        }
+      }
+    }
+
+    let query = `
+      SELECT v.*, p.param_code, p.param_name
+      FROM sarmut_base_values v
+      INNER JOIN sarmut_base_parameters p ON p.id = v.parameter_id AND p.is_active = 1
+      WHERE v.period = ? AND v.value_num IS NOT NULL
+    `;
+    const params = [period];
+    if (Array.isArray(parameterIds) && parameterIds.length > 0) {
+      const cleanIds = parameterIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+      if (cleanIds.length > 0) {
+        query += ' AND v.parameter_id IN (?)';
+        params.push(cleanIds);
+      }
+    }
+
+    const [rows] = await conn.query(query, params);
+    candidates = rows;
+    if (candidates.length === 0) {
+      const err = new Error(`Belum ada nilai parameter yang terisi untuk dipublikasikan pada periode ${period}.`);
+      err.status = 400;
+      throw err;
+    }
+
+    const remainingDraftIds = candidates.filter((c) => c.status !== 'PUBLISHED').map((c) => c.id);
+    if (remainingDraftIds.length > 0) {
       await conn.query(
         `UPDATE sarmut_base_values
          SET status = 'PUBLISHED',
@@ -846,11 +1017,23 @@ export async function publishPeriod({ period, parameterIds = null, revisionReaso
              revision_reason = COALESCE(?, revision_reason),
              updated_by = ?
          WHERE id IN (?)`,
-        [actor, trimmedReason, actor, draftIds],
+        [actor, trimmedReason, actor, remainingDraftIds],
       );
+      draftIds.push(...remainingDraftIds);
     }
 
-    if (republishedIds.length > 0 && trimmedReason) {
+    // Jika tidak ada draft baru maupun revisi item spesifik, barulah publikasi ulang eksplisit dengan alasan menaikkan revisi
+    const revisedSet = new Set(revisedIds);
+    republishedIds = candidates
+      .filter((c) => c.status === 'PUBLISHED' && !revisedSet.has(c.id))
+      .map((c) => c.id);
+
+    if (
+      pendingItems.length === 0 &&
+      remainingDraftIds.length === 0 &&
+      republishedIds.length > 0 &&
+      trimmedReason
+    ) {
       await conn.query(
         `UPDATE sarmut_base_values
          SET revision_no = revision_no + 1,
@@ -880,6 +1063,7 @@ export async function publishPeriod({ period, parameterIds = null, revisionReaso
     after: {
       published_count: candidates.length,
       newly_published: draftIds.length,
+      revised_count: revisedIds.length,
       republished: republishedIds.length,
       revision_reason: trimmedReason,
       items: candidates.map((c) => ({

@@ -155,7 +155,7 @@ test('sarmut-base-data enforces Finance-only manage access and runs draft -> pub
   assert.equal(copiedNitric.value_num, 16500);
   assert.equal(copiedNitric.status, 'DRAFT');
 
-  // 7. Create custom master parameter
+  // 7. Create custom master parameter + test inactive RBAC & protected system param_code
   const createParamRes = await fetch(`${baseUrl}/api/sarmut-base-data/parameters`, {
     method: 'POST',
     headers: {
@@ -169,9 +169,77 @@ test('sarmut-base-data enforces Finance-only manage access and runs draft -> pub
       unit: 'Rp/m³',
       value_format: 'CURRENCY',
       source_mode: 'MANUAL',
+      is_active: false,
     }),
   });
   assert.equal(createParamRes.status, 201);
+
+  // Non-Finance requesting include_inactive=1 must NOT see inactive parameters
+  const prodParamsRes = await fetch(`${baseUrl}/api/sarmut-base-data/parameters?include_inactive=1`, {
+    headers: { Authorization: `Bearer ${prodToken}` },
+  });
+  assert.equal(prodParamsRes.status, 200);
+  const prodParamsJson = await prodParamsRes.json();
+  assert.ok(
+    !prodParamsJson.data.some((p) => p.param_code === 'TEST_SBD_CUSTOM'),
+    'Non-Finance must not receive inactive parameters',
+  );
+
+  // Finance requesting include_inactive=1 DOES see inactive parameters
+  const finParamsRes = await fetch(`${baseUrl}/api/sarmut-base-data/parameters?include_inactive=1`, {
+    headers: { Authorization: `Bearer ${financeToken}` },
+  });
+  assert.equal(finParamsRes.status, 200);
+  const finParamsJson = await finParamsRes.json();
+  assert.ok(finParamsJson.data.some((p) => p.param_code === 'TEST_SBD_CUSTOM'));
+
+  // Renaming protected system param_code (CHEM_NITRIC) is rejected (400)
+  const renameSysRes = await fetch(
+    `${baseUrl}/api/sarmut-base-data/parameters/${nitric.parameter_id}`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${financeToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ param_code: 'HACKED_CODE' }),
+    },
+  );
+  assert.equal(renameSysRes.status, 400);
+
+  // Clearing a PUBLISHED parameter directly via draft save is rejected (400), not silent no-op
+  const clearPubRes = await fetch(`${baseUrl}/api/sarmut-base-data/values/draft`, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${financeToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      period: TEST_PERIOD_1,
+      revision_reason: 'Coba hapus nilai terpublikasi',
+      items: [{ parameter_id: nitric.parameter_id, value_num: null, notes: '' }],
+    }),
+  });
+  assert.equal(clearPubRes.status, 400);
+
+  // Atomic publish with dirty edit on PUBLISHED item increments revision_no by exactly +1 (2 -> 3, NOT 4)
+  const atomicPubRes = await fetch(`${baseUrl}/api/sarmut-base-data/values/publish`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${financeToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      period: TEST_PERIOD_1,
+      revision_reason: 'Koreksi atomik publikasi ulang',
+      items: [{ parameter_id: nitric.parameter_id, value_num: 17000, notes: 'Harga final' }],
+    }),
+  });
+  assert.equal(atomicPubRes.status, 200);
+  const atomicPubJson = await atomicPubRes.json();
+  const atomicNitric = atomicPubJson.data.entries.find((e) => e.param_code === 'CHEM_NITRIC');
+  assert.equal(atomicNitric.value_num, 17000);
+  assert.equal(atomicNitric.revision_no, 3);
 
   // 8. Unpublish TEST_PERIOD_1
   const unpubRes = await fetch(`${baseUrl}/api/sarmut-base-data/values/unpublish`, {

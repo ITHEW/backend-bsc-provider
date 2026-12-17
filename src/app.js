@@ -18,13 +18,24 @@ const allowedOrigins = String(process.env.ALLOWED_ORIGINS || '')
   .map((o) => o.trim())
   .filter(Boolean);
 
+const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.length === 0) {
+        if (!isProduction) return callback(null, true);
+        const corsErr = new Error('Konfigurasi ALLOWED_ORIGINS belum diisi pada mode produksi.');
+        corsErr.status = 403;
+        return callback(corsErr);
+      }
+      if (allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
-      return callback(new Error(`Origin ${origin} tidak diizinkan oleh CORS.`));
+      const corsErr = new Error(`Origin ${origin} tidak diizinkan oleh CORS.`);
+      corsErr.status = 403;
+      return callback(corsErr);
     },
     credentials: true,
     allowedHeaders: [
@@ -59,9 +70,14 @@ app.use((_req, res) => {
 // eslint-disable-next-line no-unused-vars
 app.use((err, _req, res, _next) => {
   console.error('[hew-bsc-provider error]', err);
-  res.status(err.status || 500).json({
+  const status = Number(err.status) || 500;
+  const safeMessage =
+    status >= 500 && isProduction
+      ? 'Terjadi kesalahan internal server.'
+      : err.message || 'Terjadi kesalahan internal server.';
+  res.status(status).json({
     status: false,
-    message: err.message || 'Terjadi kesalahan internal server.',
+    message: safeMessage,
   });
 });
 

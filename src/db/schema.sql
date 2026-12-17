@@ -75,7 +75,9 @@ CREATE TABLE IF NOT EXISTS finance_ratio_snapshots (
   approved_at DATETIME NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  UNIQUE KEY uq_ratio_snap (period, period_type, ratio_code)
+  UNIQUE KEY uq_ratio_snap (period, period_type, ratio_code),
+  INDEX idx_ratio_snap_code (ratio_code),
+  CONSTRAINT fk_ratio_snap_config FOREIGN KEY (ratio_code) REFERENCES finance_ratio_configs(ratio_code) ON UPDATE CASCADE ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS hris_workforce_metrics (
@@ -122,7 +124,8 @@ CREATE TABLE IF NOT EXISTS hris_objectives (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX idx_obj_dept (dept_code),
-  INDEX idx_obj_scope (scope_type)
+  INDEX idx_obj_scope (scope_type),
+  CONSTRAINT fk_obj_dept FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS hris_objective_realizations (
@@ -164,7 +167,9 @@ CREATE TABLE IF NOT EXISTS hris_action_plans (
   created_by VARCHAR(100) NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  CONSTRAINT fk_action_obj FOREIGN KEY (objective_id) REFERENCES hris_objectives(id) ON DELETE SET NULL
+  INDEX idx_ap_owner_dept (owner_dept),
+  CONSTRAINT fk_action_obj FOREIGN KEY (objective_id) REFERENCES hris_objectives(id) ON DELETE SET NULL,
+  CONSTRAINT fk_ap_owner_dept FOREIGN KEY (owner_dept) REFERENCES departments(dept_code) ON UPDATE CASCADE ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS sync_logs (
@@ -276,7 +281,15 @@ CREATE TABLE IF NOT EXISTS budget_adjustments (
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX idx_ba_type_status (adjustment_type, status),
   INDEX idx_ba_dept_year (dept_code, fiscal_year, period),
-  INDEX idx_ba_period_status (period, status)
+  INDEX idx_ba_period_status (period, status),
+  INDEX idx_ba_year_status_dept (fiscal_year, status, dept_code),
+  CONSTRAINT fk_ba_dept FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT chk_ba_amount_positive CHECK (amount_idr > 0),
+  CONSTRAINT chk_ba_transfer_coas CHECK (
+    adjustment_type <> 'TRANSFER'
+    OR (source_coa_code IS NOT NULL AND source_coa_code <> '' AND source_coa_code <> target_coa_code)
+  ),
+  CONSTRAINT chk_ba_fiscal_year_match CHECK (fiscal_year = CAST(LEFT(period, 4) AS UNSIGNED))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS budget_non_regular_requests (
@@ -301,5 +314,7 @@ CREATE TABLE IF NOT EXISTS budget_non_regular_requests (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX idx_bnr_period_status (target_period, status),
-  INDEX idx_bnr_dept_period (dept_code, target_period)
+  INDEX idx_bnr_dept_period (dept_code, target_period),
+  CONSTRAINT fk_bnr_dept FOREIGN KEY (dept_code) REFERENCES departments(dept_code) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT chk_bnr_amount_positive CHECK (estimated_amount_idr > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

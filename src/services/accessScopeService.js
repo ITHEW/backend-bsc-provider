@@ -69,6 +69,19 @@ const DEPT_ALIAS_MAP = {
 
 const deptScopeCache = new Map();
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_SCOPE_CACHE_ENTRIES = 500;
+
+function pruneDeptScopeCache() {
+  const now = Date.now();
+  for (const [k, v] of deptScopeCache.entries()) {
+    if (!v || v.expiresAt <= now) deptScopeCache.delete(k);
+  }
+  while (deptScopeCache.size >= MAX_SCOPE_CACHE_ENTRIES) {
+    const oldestKey = deptScopeCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    deptScopeCache.delete(oldestKey);
+  }
+}
 
 function normalizeDeptKey(value) {
   return String(value ?? '')
@@ -157,6 +170,7 @@ async function resolveDepartmentFromUpstream(req, username, groupId) {
   }
 
   const resolved = normalizeDepartmentCodeAlias(rawCode, rawName) || '__UNASSIGNED__';
+  pruneDeptScopeCache();
   deptScopeCache.set(cacheKey, { deptCode: resolved, expiresAt: Date.now() + CACHE_TTL_MS });
   return resolved;
 }
@@ -222,23 +236,31 @@ export function canManageFinanceData(scope) {
   return dept === 'F&A' || dept === 'FAT';
 }
 
-export async function requireFinanceManageAccess(req, res, next) {
-  try {
-    if (!req.bscScope) {
-      req.bscScope = await resolveRequestScope(req);
+export function createRequireFinanceManageAccess(
+  message = 'Akses ditolak: hanya departemen Finance (F&A) atau admin berwenang yang diizinkan.',
+) {
+  return async function requireFinanceAccessMiddleware(req, res, next) {
+    try {
+      if (!req.bscScope) {
+        req.bscScope = await resolveRequestScope(req);
+      }
+      if (!canManageFinanceData(req.bscScope)) {
+        return res.status(403).json({
+          status: false,
+          code: 'FORBIDDEN',
+          message,
+        });
+      }
+      return next();
+    } catch (err) {
+      return next(err);
     }
-    if (!canManageFinanceData(req.bscScope)) {
-      return res.status(403).json({
-        status: false,
-        code: 'FORBIDDEN',
-        message: 'Akses ditolak: hanya departemen Finance (F&A) atau admin berwenang yang dapat mengelola & mempublikasikan data dasar.',
-      });
-    }
-    return next();
-  } catch (err) {
-    return next(err);
-  }
+  };
 }
+
+export const requireFinanceManageAccess = createRequireFinanceManageAccess(
+  'Akses ditolak: hanya departemen Finance (F&A) atau admin berwenang yang diizinkan untuk aksi ini.',
+);
 
 export async function recordAuditLog({
   req = null,

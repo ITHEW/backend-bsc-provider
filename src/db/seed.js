@@ -9,24 +9,37 @@ const __filename = fileURLToPath(import.meta.url);
 export async function runSeed() {
   await runMigrations();
 
+  // 10 departemen kanonik aktif HEW + CORP & kode legacy non-aktif (untuk integritas FK data historis)
   const departments = [
-    ['FAT', 'Finance, Accounting & Tax', 'FINANCIAL', 15.0],
-    ['GA', 'General Affair & Legal', 'INTERNAL_PROCESS', 10.0],
-    ['HC', 'Human Capital (HRD)', 'LEARNING_GROWTH', 10.0],
-    ['OPS', 'Operations Manager', 'INTERNAL_PROCESS', 15.0],
-    ['PROC', 'Procurement & Purchasing', 'INTERNAL_PROCESS', 10.0],
-    ['ENG', 'Production & Engineering', 'INTERNAL_PROCESS', 15.0],
-    ['QLT', 'Quality Management', 'INTERNAL_PROCESS', 10.0],
-    ['RND', 'Research & Development', 'LEARNING_GROWTH', 7.5],
-    ['SCM', 'Supply Chain Management', 'INTERNAL_PROCESS', 7.5],
+    ['F&A', 'FINANCE, ACCOUNTING, & TAX', 'FINANCIAL', 15.0, 1],
+    ['MR', 'MANAGEMENT REPRESENTATIVE', 'INTERNAL_PROCESS', 10.0, 1],
+    ['BOD', 'BOARD OF DIRECTORS', 'FINANCIAL', 15.0, 1],
+    ['HX', 'HUMAN EXPERIENCE', 'LEARNING_GROWTH', 10.0, 1],
+    ['GA', 'GENERAL AFFAIR', 'INTERNAL_PROCESS', 10.0, 1],
+    ['QR&D', 'QUALITY RESEARCH & DEVELOPMENT', 'INTERNAL_PROCESS', 10.0, 1],
+    ['SC', 'SUPPLY CHAIN', 'INTERNAL_PROCESS', 10.0, 1],
+    ['PROC', 'PROCUREMENT', 'INTERNAL_PROCESS', 5.0, 1],
+    ['PROD', 'PRODUKSI', 'INTERNAL_PROCESS', 10.0, 1],
+    ['ENG', 'ENGINEERING', 'INTERNAL_PROCESS', 5.0, 1],
+    ['CORP', 'CORPORATE / PERUSAHAAN', 'FINANCIAL', 0.0, 0],
+    ['FAT', 'Finance, Accounting & Tax (Legacy)', 'FINANCIAL', 0.0, 0],
+    ['HC', 'Human Capital (Legacy)', 'LEARNING_GROWTH', 0.0, 0],
+    ['OPS', 'Operations Manager (Legacy)', 'INTERNAL_PROCESS', 0.0, 0],
+    ['QLT', 'Quality Management (Legacy)', 'INTERNAL_PROCESS', 0.0, 0],
+    ['RND', 'Research & Development (Legacy)', 'LEARNING_GROWTH', 0.0, 0],
+    ['SCM', 'Supply Chain Management (Legacy)', 'INTERNAL_PROCESS', 0.0, 0],
   ];
 
-  for (const [code, name, perspective, weight] of departments) {
+  for (const [code, name, perspective, weight, isActive] of departments) {
     await pool.query(
-      `INSERT INTO departments (dept_code, name, perspective_default, weight_pct)
-       VALUES (?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE name = VALUES(name), perspective_default = VALUES(perspective_default), weight_pct = VALUES(weight_pct)`,
-      [code, name, perspective, weight],
+      `INSERT INTO departments (dept_code, name, perspective_default, weight_pct, is_active)
+       VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         name = VALUES(name),
+         perspective_default = VALUES(perspective_default),
+         weight_pct = VALUES(weight_pct),
+         is_active = VALUES(is_active)`,
+      [code, name, perspective, weight, isActive],
     );
   }
 

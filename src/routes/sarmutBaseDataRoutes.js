@@ -1,6 +1,10 @@
 import express from 'express';
 import { requireJwtAuth } from '../middleware/jwtAuth.js';
-import { attachBscScope, requireFinanceManageAccess } from '../services/accessScopeService.js';
+import {
+  attachBscScope,
+  canManageFinanceData,
+  createRequireFinanceManageAccess,
+} from '../services/accessScopeService.js';
 import {
   copyFromPreviousMonth,
   createParameter,
@@ -15,6 +19,9 @@ import {
 } from '../services/sarmutBaseDataService.js';
 
 const router = express.Router();
+const requireFinanceManageAccess = createRequireFinanceManageAccess(
+  'Akses ditolak: hanya departemen Finance (F&A) atau admin berwenang yang dapat mengelola & mempublikasikan data dasar.',
+);
 
 router.use(requireJwtAuth);
 router.use(attachBscScope);
@@ -43,7 +50,8 @@ router.get('/published', async (req, res, next) => {
  */
 router.get('/parameters', async (req, res, next) => {
   try {
-    const includeInactive = String(req.query.include_inactive || '') === '1';
+    const wantsInactive = String(req.query.include_inactive || '') === '1';
+    const includeInactive = wantsInactive && canManageFinanceData(req.bscScope);
     const data = await listParameters({ includeInactive });
     res.json({ status: true, data });
   } catch (err) {
@@ -139,6 +147,7 @@ router.post('/values/publish', requireFinanceManageAccess, async (req, res, next
       {
         period: req.body?.period,
         parameterIds: req.body?.parameter_ids || null,
+        items: Array.isArray(req.body?.items) ? req.body.items : null,
         revisionReason: req.body?.revision_reason || '',
       },
       req,

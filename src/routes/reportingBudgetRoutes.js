@@ -1,6 +1,6 @@
 import express from 'express';
 import { requireJwtAuth } from '../middleware/jwtAuth.js';
-import { attachBscScope, requireFinanceManageAccess } from '../services/accessScopeService.js';
+import { attachBscScope, createRequireFinanceManageAccess } from '../services/accessScopeService.js';
 import {
   cancelAdjustment,
   createAdjustment,
@@ -17,6 +17,9 @@ import {
 } from '../services/reportingBudgetService.js';
 
 const router = express.Router();
+const requireFinanceManageAccess = createRequireFinanceManageAccess(
+  'Akses ditolak: hanya departemen Finance (F&A) atau admin berwenang yang dapat mengakses fitur LK Finance & Approval Budget.',
+);
 
 router.use(requireJwtAuth);
 router.use(attachBscScope);

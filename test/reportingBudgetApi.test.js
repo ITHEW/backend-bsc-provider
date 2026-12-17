@@ -197,4 +197,94 @@ test('reporting-budget enforces department vs Finance access and runs full Top U
   assert.equal(reqReview.status, 200);
   const reqRevJson = await reqReview.json();
   assert.equal(reqRevJson.data.status, 'PLANNED');
+
+  // 9. Re-reviewing an already approved adjustment is rejected (prevents race/overwrite)
+  const doubleReview = await fetch(
+    `${baseUrl}/api/reporting-budget/adjustments/${topupId}/review`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${financeToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ decision: 'REJECTED', review_notes: 'Coba timpa status' }),
+    },
+  );
+  assert.ok(doubleReview.status === 400 || doubleReview.status === 409);
+
+  // 10. Non-regular request update rounds amount, validates title/description, and writes audit log
+  const reqCreate2 = await fetch(`${baseUrl}/api/reporting-budget/non-regular-requests`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${prodToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      target_period: TEST_NEXT_PERIOD,
+      title: 'Pembelian Filter HEPA Cadangan',
+      category: 'OPERASIONAL',
+      estimated_amount_idr: 1250000.7,
+      urgency: 'MEDIUM',
+      description: 'Penggantian filter ruangan bersih lini produksi.',
+    }),
+  });
+  assert.equal(reqCreate2.status, 201);
+  const req2Json = await reqCreate2.json();
+  assert.equal(req2Json.data.estimated_amount_idr, 1250001);
+
+  const badUpdate = await fetch(
+    `${baseUrl}/api/reporting-budget/non-regular-requests/${req2Json.data.id}`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${prodToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'AB', description: 'ok' }),
+    },
+  );
+  assert.equal(badUpdate.status, 400);
+
+  const okUpdate = await fetch(
+    `${baseUrl}/api/reporting-budget/non-regular-requests/${req2Json.data.id}`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${prodToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        title: 'Pembelian Filter HEPA Cadangan (Revisi)',
+        estimated_amount_idr: 1500000.4,
+        description: 'Revisi spesifikasi filter HEPA untuk ruang bersih.',
+      }),
+    },
+  );
+  assert.equal(okUpdate.status, 200);
+  const okUpdateJson = await okUpdate.json();
+  assert.equal(okUpdateJson.data.estimated_amount_idr, 1500000);
+
+  const [updAuditRows] = await pool.query(
+    "SELECT action FROM audit_logs WHERE entity_type = 'REPORTING_BUDGET' AND entity_id = ? AND action = 'UPDATE_NON_REGULAR_REQUEST'",
+    [req2Json.data.request_no],
+  );
+  assert.equal(updAuditRows.length, 1);
+
+  // 11. Transfer on unmapped/zero-balance source CoA is blocked strictly (no bypass when empty)
+  const badTransfer = await fetch(`${baseUrl}/api/reporting-budget/adjustments`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${prodToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      adjustment_type: 'TRANSFER',
+      period: TEST_PERIOD,
+      source_coa_code: '99999991',
+      target_coa_code: '99999992',
+      amount_idr: 5000000,
+      reason: 'Uji bypass transfer CoA tanpa alokasi',
+    }),
+  });
+  assert.equal(badTransfer.status, 400);
 });

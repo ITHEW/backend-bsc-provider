@@ -3,6 +3,19 @@ import jwt from 'jsonwebtoken';
 
 const upstreamTokenCache = new Map();
 const CACHE_TTL_MS = 3 * 60 * 1000;
+const MAX_TOKEN_CACHE_ENTRIES = 500;
+
+function pruneTokenCache() {
+  const now = Date.now();
+  for (const [k, v] of upstreamTokenCache.entries()) {
+    if (!v || v.expiresAt <= now) upstreamTokenCache.delete(k);
+  }
+  while (upstreamTokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+    const oldestKey = upstreamTokenCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    upstreamTokenCache.delete(oldestKey);
+  }
+}
 
 function tokenHash(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -48,6 +61,7 @@ async function verifyTokenWithUpstreamHew(token, xUsername) {
       verified_via: 'HEW_UPSTREAM',
     };
 
+    pruneTokenCache();
     upstreamTokenCache.set(key, {
       user,
       expiresAt: Math.min(expMs, Date.now() + CACHE_TTL_MS),
