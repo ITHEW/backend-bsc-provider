@@ -183,7 +183,6 @@ export function resolveAccountAllocations(
       );
       if (!code) continue;
       const pct = Number(a.allocation_percent ?? a.percent ?? 0);
-      if (pct <= 0) continue;
       const monthlyValues =
         Array.isArray(a.monthly_values) && a.monthly_values.length === 12
           ? a.monthly_values.map((v) => Math.round(Number(v) || 0))
@@ -192,9 +191,14 @@ export function resolveAccountAllocations(
         a.annual_amount !== undefined && a.annual_amount !== null && Number.isFinite(Number(a.annual_amount))
           ? Math.round(Number(a.annual_amount))
           : null;
+      const hasNominal =
+        (annualAmount !== null && annualAmount > 0) ||
+        (Array.isArray(monthlyValues) && monthlyValues.some((v) => v > 0));
+      if (pct <= 0 && !hasNominal) continue;
       mapped.push({
         dept_code: code,
         dept_name: String(a.department_name || a.name || code),
+        allocation_mode: String(a.allocation_mode || 'PERCENT').toUpperCase(),
         allocation_percent: pct,
         monthly_values: monthlyValues,
         annual_amount: annualAmount,
@@ -222,6 +226,80 @@ export function resolveAccountAllocations(
   }
 
   return [];
+}
+
+export function resolveBudgetPeriodStatus(workflow, month = 0) {
+  const m = Number(month) || 0;
+  const wf = workflow && typeof workflow === 'object' ? workflow : null;
+  const monthsList = Array.isArray(wf?.months) ? wf.months : null;
+  const isLegacyFinal = !monthsList && String(wf?.status || '').toUpperCase() === 'FINAL';
+
+  const finalizedMonths = monthsList
+    ? monthsList
+        .filter((item) => String(item?.status || '').toUpperCase() === 'FINAL')
+        .map((item) => Number(item.month))
+        .filter((n) => Number.isInteger(n) && n >= 1 && n <= 12)
+        .sort((a, b) => a - b)
+    : Array.isArray(wf?.finalized_months)
+      ? wf.finalized_months.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 12).sort((a, b) => a - b)
+      : isLegacyFinal
+        ? Array.from({ length: 12 }, (_, idx) => idx + 1)
+        : [];
+
+  const finalizedCount = finalizedMonths.length;
+  const finalizedSet = new Set(finalizedMonths);
+
+  if (m >= 1 && m <= 12) {
+    const entry = monthsList ? monthsList.find((item) => Number(item.month) === m) : null;
+    const isFinal = finalizedSet.has(m);
+    return {
+      status: isFinal ? 'FINAL' : 'DRAFT',
+      label: isFinal ? 'Final' : 'Draft',
+      month: m,
+      finalized_count: finalizedCount,
+      total_months: 12,
+      finalized_months: finalizedMonths,
+      finalized_at: isFinal ? (entry?.finalized_at || wf?.finalized_at || null) : null,
+      finalized_by: isFinal ? (entry?.finalized_by || wf?.finalized_by || null) : null,
+    };
+  }
+
+  if (finalizedCount >= 12) {
+    return {
+      status: 'FINAL',
+      label: 'Final (12/12 Bulan)',
+      month: 0,
+      finalized_count: 12,
+      total_months: 12,
+      finalized_months: finalizedMonths,
+      finalized_at: wf?.finalized_at || null,
+      finalized_by: wf?.finalized_by || null,
+    };
+  }
+
+  if (finalizedCount > 0) {
+    return {
+      status: 'PARTIAL',
+      label: `Draft (${finalizedCount}/12 Bulan Final)`,
+      month: 0,
+      finalized_count: finalizedCount,
+      total_months: 12,
+      finalized_months: finalizedMonths,
+      finalized_at: wf?.finalized_at || null,
+      finalized_by: wf?.finalized_by || null,
+    };
+  }
+
+  return {
+    status: 'DRAFT',
+    label: 'Draft',
+    month: 0,
+    finalized_count: 0,
+    total_months: 12,
+    finalized_months: [],
+    finalized_at: null,
+    finalized_by: null,
+  };
 }
 
 /**

@@ -23,6 +23,7 @@ import {
   nextMonthPeriod,
   periodToYearMonth,
   resolveAccountAllocations,
+  resolveBudgetPeriodStatus,
   validateSameDepartmentTransfer,
 } from './reportingBudgetUtils.js';
 
@@ -163,11 +164,12 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
 
   const range = dateRangeForYearMonth(y, m);
 
-  const [coaMasterRowsRes, salesRes, costsRes, varianceRes, odooPnlRes] = await Promise.all([
+  const [coaMasterRowsRes, salesRes, costsRes, varianceRes, workflowRes, odooPnlRes] = await Promise.all([
     pool.query(`SELECT * FROM coa_master WHERE statement_type = 'PNL' AND is_active = 1 ORDER BY coa_code ASC`),
     fetchJsonSafe(`${baseRoot}/finance-budget/pnl/sales?year=${y}`, headers, timeoutMs),
     fetchJsonSafe(`${baseRoot}/finance-budget/pnl/costs?year=${y}`, headers, timeoutMs),
     fetchJsonSafe(`${baseRoot}/finance-budget/pnl/variance?year=${y}`, headers, timeoutMs),
+    fetchJsonSafe(`${baseRoot}/finance-budget/pnl/workflow?year=${y}`, headers, timeoutMs),
     fetchJsonSafe(
       `${odooBase}/accounts/profit-loss?date_from=${range.dateFrom}&date_to=${range.dateTo}`,
       headers,
@@ -258,6 +260,13 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
     });
   }
 
+  const budgetWorkflow =
+    (workflowRes.ok && workflowRes.json?.data) ||
+    costsRes.json?.data?.workflow ||
+    salesRes.json?.data?.workflow ||
+    null;
+  const budgetStatus = resolveBudgetPeriodStatus(budgetWorkflow, m);
+
   const data = {
     year: y,
     month: m,
@@ -266,9 +275,12 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
     actualByCoa,
     upstreamVariance: varianceRes.ok && varianceRes.json?.data ? varianceRes.json.data : null,
     odooSummary: odooPayload?.summary || null,
+    budgetWorkflow,
+    budgetStatus,
     sources: {
       pnl_sales_ok: Boolean(salesRes.ok && salesAccounts.length > 0),
       pnl_costs_ok: Boolean(costsRes.ok && costAccounts.length > 0),
+      pnl_workflow_ok: Boolean(budgetWorkflow),
       odoo_actual_ok: Boolean(odooPnlRes.ok && odooAccounts.length > 0),
       coa_master_count: coaMasterRows.length,
     },
@@ -960,6 +972,8 @@ export async function getDepartmentLkComparison(
     year: y,
     month: m,
     range: upstream.range,
+    budget_status: upstream.budgetStatus,
+    budget_workflow: upstream.budgetWorkflow,
     dept_code: isFinanceAllDepts ? 'ALL' : actorDept.dept_code,
     dept_name: isFinanceAllDepts ? 'Semua Departemen' : actorDept.dept_name,
     dept_filter: isFinanceAllDepts ? 'ALL' : actorDept.dept_code,
@@ -1101,6 +1115,8 @@ export async function getFinanceFullLkComparison(
     year: y,
     month: m,
     range: upstream.range,
+    budget_status: upstream.budgetStatus,
+    budget_workflow: upstream.budgetWorkflow,
     dept_filter: filterDept || 'ALL',
     departments: Array.from(deptMap.values()),
     rows: filteredRows,

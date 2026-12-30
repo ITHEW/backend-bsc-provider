@@ -11,6 +11,7 @@ import {
   generateRequestNo,
   nextMonthPeriod,
   resolveAccountAllocations,
+  resolveBudgetPeriodStatus,
   validateSameDepartmentTransfer,
 } from '../src/services/reportingBudgetUtils.js';
 
@@ -523,4 +524,58 @@ test('enrichTransactionsWithOdooLines aggregates multi-item lines on the same bi
   );
   assert.equal(prodEnriched[0].product_name, 'Sparepart Engsel stainless 4 inch');
   assert.equal(prodEnriched[0].line_items.length, 0);
+});
+
+test('resolveAccountAllocations retains nominal FIXED/MANUAL allocations even when allocation_percent rounds to 0', () => {
+  const acc = {
+    account_code: '61100102',
+    account_name: 'Gaji Pokok Karyawan',
+    department_allocations: [
+      {
+        department_code: 'GA',
+        department_name: 'General Affair',
+        allocation_mode: 'FIXED',
+        allocation_percent: 0,
+        annual_amount: 1200000,
+        monthly_values: Array(12).fill(100000),
+      },
+    ],
+  };
+  const allocs = resolveAccountAllocations(acc, null, { allowMasterFallback: false });
+  assert.equal(allocs.length, 1);
+  assert.equal(allocs[0].dept_code, 'GA');
+  assert.equal(allocs[0].allocation_mode, 'FIXED');
+  assert.equal(allocs[0].annual_amount, 1200000);
+});
+
+test('resolveBudgetPeriodStatus computes Draft, Partial, and Final status for monthly and annual views', () => {
+  const wf = {
+    status: 'DRAFT',
+    workflow_stage: 'PARTIAL',
+    months: Array.from({ length: 12 }, (_, idx) => ({
+      month: idx + 1,
+      status: idx < 2 ? 'FINAL' : 'DRAFT',
+      finalized_at: idx < 2 ? '2026-02-01T10:00:00Z' : null,
+      finalized_by: idx < 2 ? 'fin_admin' : null,
+    })),
+    finalized_months: [1, 2],
+    finalized_count: 2,
+  };
+
+  const janStatus = resolveBudgetPeriodStatus(wf, 1);
+  assert.equal(janStatus.status, 'FINAL');
+  assert.equal(janStatus.label, 'Final');
+  assert.equal(janStatus.finalized_by, 'fin_admin');
+
+  const marStatus = resolveBudgetPeriodStatus(wf, 3);
+  assert.equal(marStatus.status, 'DRAFT');
+  assert.equal(marStatus.label, 'Draft');
+
+  const annualPartial = resolveBudgetPeriodStatus(wf, 0);
+  assert.equal(annualPartial.status, 'PARTIAL');
+  assert.equal(annualPartial.label, 'Draft (2/12 Bulan Final)');
+
+  const emptyDraft = resolveBudgetPeriodStatus(null, 5);
+  assert.equal(emptyDraft.status, 'DRAFT');
+  assert.equal(emptyDraft.label, 'Draft');
 });
