@@ -224,7 +224,12 @@ async function fetchHewJson(url, options = {}, timeoutMs = 15000) {
   }
 }
 
-export async function loginHewMain({ baseUrl, username, password, timeoutMs = 15000 }) {
+export async function loginHewMain({
+  baseUrl = process.env.HEW_API_BASE_URL || 'https://herbaemas.com',
+  username = process.env.HEW_API_USERNAME,
+  password = process.env.HEW_API_PASSWORD,
+  timeoutMs = Number(process.env.HEW_API_TIMEOUT_MS || 15000),
+} = {}) {
   const cleanBase = String(baseUrl || '').replace(/\/+$/, '');
   if (!cleanBase || !username || !password) {
     throw new Error('Konfigurasi HEW_API_BASE_URL, HEW_API_USERNAME, dan HEW_API_PASSWORD wajib diisi.');

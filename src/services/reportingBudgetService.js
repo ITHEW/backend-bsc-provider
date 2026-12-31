@@ -34,6 +34,113 @@ const deptOdooLinesCache = new Map();
 const billDetailCache = new Map();
 const UPSTREAM_TTL_MS = 60 * 1000;
 const BILL_DETAIL_TTL_MS = 5 * 60 * 1000;
+const SERVICE_TOKEN_TTL_MS = 15 * 60 * 1000;
+
+let cachedServiceAuth = { token: '', username: '', expiresAt: 0 };
+let pendingServiceLogin = null;
+
+async function getHewServiceHeaders({ forceRefresh = false } = {}) {
+  const baseUrl = String(process.env.HEW_API_BASE_URL || 'https://herbaemas.com').replace(/\/+$/, '');
+  const username = String(process.env.HEW_API_USERNAME || '').trim();
+  const password = String(process.env.HEW_API_PASSWORD || '').trim();
+  if (!baseUrl || !username || !password) return null;
+
+  const now = Date.now();
+  if (!forceRefresh && cachedServiceAuth.token && cachedServiceAuth.expiresAt > now) {
+    return {
+      Accept: 'application/json',
+      Authorization: `Bearer ${cachedServiceAuth.token}`,
+      'x-username': cachedServiceAuth.username,
+    };
+  }
+
+  if (forceRefresh) {
+    cachedServiceAuth = { token: '', username: '', expiresAt: 0 };
+  }
+
+  if (!pendingServiceLogin) {
+    const timeoutMs = Number(process.env.HEW_API_TIMEOUT_MS || 15000);
+    pendingServiceLogin = loginHewMain({ baseUrl, username, password, timeoutMs })
+      .then((token) => {
+        if (token) {
+          cachedServiceAuth = {
+            token,
+            username,
+            expiresAt: Date.now() + SERVICE_TOKEN_TTL_MS,
+          };
+          return cachedServiceAuth;
+        }
+        return null;
+      })
+      .catch((err) => {
+        console.warn('[reporting-budget] Service login HEW gagal:', err?.message || err);
+        return null;
+      })
+      .finally(() => {
+        pendingServiceLogin = null;
+      });
+  }
+
+  const auth = await pendingServiceLogin;
+  if (!auth?.token) return null;
+  return {
+    Accept: 'application/json',
+    Authorization: `Bearer ${auth.token}`,
+    'x-username': auth.username,
+  };
+}
+
+/**
+ * Fetch JSON dari API utama HEW dengan fallback kredensial service account.
+ * Untuk endpoint /finance-budget/pnl/* (yang diproteksi menu Finance /accounting/pnl-budget),
+ * gunakan preferServiceAuth=true agar user non-Finance (mis. Produksi) tetap mendapat data
+ * budget departemennya sendiri (setelah difilter ketat per actorDept oleh reportingBudgetService).
+ */
+async function fetchHewWithAuthFallback(
+  url,
+  { userAuthHeader = '', preferServiceAuth = false, timeoutMs = 10000 } = {},
+) {
+  const userHeaders = userAuthHeader
+    ? { Accept: 'application/json', Authorization: userAuthHeader }
+    : null;
+
+  const tryService = async () => {
+    const svcHeaders = await getHewServiceHeaders();
+    if (!svcHeaders) return null;
+    let res = await fetchJsonSafe(url, svcHeaders, timeoutMs);
+    if (res.status === 401) {
+      const refreshed = await getHewServiceHeaders({ forceRefresh: true });
+      if (refreshed) {
+        res = await fetchJsonSafe(url, refreshed, timeoutMs);
+      }
+    }
+    return res;
+  };
+
+  if (preferServiceAuth) {
+    const svcRes = await tryService();
+    if (svcRes && svcRes.ok) return svcRes;
+    if (userHeaders) {
+      const userRes = await fetchJsonSafe(url, userHeaders, timeoutMs);
+      if (userRes.ok) return userRes;
+      return svcRes || userRes;
+    }
+    return svcRes || fetchJsonSafe(url, { Accept: 'application/json' }, timeoutMs);
+  }
+
+  if (userHeaders) {
+    const userRes = await fetchJsonSafe(url, userHeaders, timeoutMs);
+    if (userRes.ok || (userRes.status !== 401 && userRes.status !== 403)) {
+      return userRes;
+    }
+    const svcRes = await tryService();
+    return svcRes?.ok ? svcRes : userRes;
+  }
+
+  const svcRes = await tryService();
+  if (svcRes) return svcRes;
+  return fetchJsonSafe(url, { Accept: 'application/json' }, timeoutMs);
+}
 
 function setBoundedCache(cacheMap, key, entry, maxEntries = 200) {
   const now = Date.now();
@@ -147,33 +254,40 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
   const odooBase = String(process.env.ODOO_API_URL || `${baseRoot}/odoo/api`).replace(/\/+$/, '');
   const timeoutMs = Math.min(12000, Number(process.env.ODOO_API_TIMEOUT_MS || 10000));
 
-  let tokenHeader = authHeader;
-  if (!tokenHeader) {
-    try {
-      const token = await loginHewMain();
-      if (token) tokenHeader = `Bearer ${token}`;
-    } catch {
-      // continue without token
-    }
-  }
-
-  const headers = {
-    Accept: 'application/json',
-    ...(tokenHeader ? { Authorization: tokenHeader } : {}),
-  };
-
   const range = dateRangeForYearMonth(y, m);
 
+  // Endpoint /finance-budget/pnl/* dibatasi menu Finance (/accounting/pnl-budget) di backend utama.
+  // Gunakan service account (preferServiceAuth: true) agar user departemen non-Finance (mis. Produksi)
+  // tidak terkena 403 saat membuka LK-Departemen; pembatasan akses per departemen tetap dijaga ketat di layer ini.
   const [coaMasterRowsRes, salesRes, costsRes, varianceRes, workflowRes, odooPnlRes] = await Promise.all([
     pool.query(`SELECT * FROM coa_master WHERE statement_type = 'PNL' AND is_active = 1 ORDER BY coa_code ASC`),
-    fetchJsonSafe(`${baseRoot}/finance-budget/pnl/sales?year=${y}`, headers, timeoutMs),
-    fetchJsonSafe(`${baseRoot}/finance-budget/pnl/costs?year=${y}`, headers, timeoutMs),
-    fetchJsonSafe(`${baseRoot}/finance-budget/pnl/variance?year=${y}`, headers, timeoutMs),
-    fetchJsonSafe(`${baseRoot}/finance-budget/pnl/workflow?year=${y}`, headers, timeoutMs),
-    fetchJsonSafe(
-      `${odooBase}/accounts/profit-loss?date_from=${range.dateFrom}&date_to=${range.dateTo}`,
-      headers,
+    fetchHewWithAuthFallback(`${baseRoot}/finance-budget/pnl/sales?year=${y}`, {
+      userAuthHeader: authHeader,
+      preferServiceAuth: true,
       timeoutMs,
+    }),
+    fetchHewWithAuthFallback(`${baseRoot}/finance-budget/pnl/costs?year=${y}`, {
+      userAuthHeader: authHeader,
+      preferServiceAuth: true,
+      timeoutMs,
+    }),
+    fetchHewWithAuthFallback(`${baseRoot}/finance-budget/pnl/variance?year=${y}`, {
+      userAuthHeader: authHeader,
+      preferServiceAuth: true,
+      timeoutMs,
+    }),
+    fetchHewWithAuthFallback(`${baseRoot}/finance-budget/pnl/workflow?year=${y}`, {
+      userAuthHeader: authHeader,
+      preferServiceAuth: true,
+      timeoutMs,
+    }),
+    fetchHewWithAuthFallback(
+      `${odooBase}/accounts/profit-loss?date_from=${range.dateFrom}&date_to=${range.dateTo}`,
+      {
+        userAuthHeader: authHeader,
+        preferServiceAuth: false,
+        timeoutMs,
+      },
     ),
   ]);
 
@@ -286,8 +400,9 @@ async function loadUpstreamBudgetAndActual({ year, month = 0, authHeader = '', f
     },
   };
 
-  // Hanya cache hasil jika upstream berhasil merespons (hindari error caching 60 detik)
-  if ((data.sources.pnl_costs_ok || data.sources.pnl_sales_ok) && data.sources.odoo_actual_ok) {
+  // Hanya cache hasil jika upstream berhasil merespons (hindari error caching 60 detik;
+  // tetap cache tahun mendatang seperti 2027 saat budget PnL sudah ada meski actual Odoo masih kosong)
+  if (data.sources.pnl_costs_ok || data.sources.pnl_sales_ok || data.sources.odoo_actual_ok) {
     setBoundedCache(upstreamCache, cacheKey, { data, expiresAt: Date.now() + UPSTREAM_TTL_MS }, 60);
   }
   return data;
@@ -386,22 +501,18 @@ async function loadLedgerSummaryForYear({ year, authHeader = '', forceRefresh = 
   const baseRoot = String(process.env.HEW_API_BASE_URL || 'https://herbaemas.com').replace(/\/+$/, '');
   const timeoutMs = Math.min(15000, Number(process.env.ODOO_API_TIMEOUT_MS || 12000));
 
-  let tokenHeader = authHeader;
-  if (!tokenHeader) {
-    try {
-      const token = await loginHewMain();
-      if (token) tokenHeader = `Bearer ${token}`;
-    } catch {
-      // continue without token
+  let headers = authHeader
+    ? { Accept: 'application/json', Authorization: authHeader }
+    : (await getHewServiceHeaders()) || { Accept: 'application/json' };
+
+  let res = await fetchJsonSafe(`${baseRoot}/accounting/ledger-summary?year=${y}`, headers, timeoutMs);
+  if (!res.ok && (res.status === 401 || res.status === 403)) {
+    const svcHeaders = await getHewServiceHeaders({ forceRefresh: res.status === 401 });
+    if (svcHeaders) {
+      headers = svcHeaders;
+      res = await fetchJsonSafe(`${baseRoot}/accounting/ledger-summary?year=${y}`, headers, timeoutMs);
     }
   }
-
-  const headers = {
-    Accept: 'application/json',
-    ...(tokenHeader ? { Authorization: tokenHeader } : {}),
-  };
-
-  const res = await fetchJsonSafe(`${baseRoot}/accounting/ledger-summary?year=${y}`, headers, timeoutMs);
   const rawRows = Array.isArray(res.json?.data?.rows)
     ? res.json.data.rows
     : Array.isArray(res.json?.data)
@@ -592,19 +703,10 @@ export async function getCoaTransactionDetails(
     return { year: y, month: m, dept_code: effectiveDeptCode, coa_code: targetCoa, transactions: [] };
   }
 
-  let tokenHeader = authHeader;
-  if (!tokenHeader) {
-    try {
-      const token = await loginHewMain();
-      if (token) tokenHeader = `Bearer ${token}`;
-    } catch {
-      // continue without token
-    }
-  }
-  const headers = {
-    Accept: 'application/json',
-    ...(tokenHeader ? { Authorization: tokenHeader } : {}),
-  };
+  const headers =
+    (authHeader ? { Accept: 'application/json', Authorization: authHeader } : null) ||
+    (await getHewServiceHeaders()) ||
+    { Accept: 'application/json' };
 
   let enriched = coaEntry.lines;
   const needsProduct = enriched.some((tx) => !tx.product_name);
